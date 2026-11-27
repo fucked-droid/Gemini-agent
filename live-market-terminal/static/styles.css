@@ -15,7 +15,7 @@ body,
     margin: 0;
     padding: 0;
     display: grid;
-    grid-template-rows: 44px 32px 1fr;
+    grid-template-rows: 42px 30px 1fr;
     background: #0b0f17;
     color: #e2e8f0;
     font-family: monospace;
@@ -35,10 +35,10 @@ body,
 .right { text-align: right; }
 .center { text-align: center; }
 
-/* ROW 1: SLIM TOP BAR (44px) */
+/* ROW 1: SLIM TOP BAR (42px) */
 .top-bar {
-    height: 44px;
-    max-height: 44px;
+    height: 42px;
+    max-height: 42px;
     padding: 0 12px;
     background: #111827;
     border-bottom: 1px solid #1e293b;
@@ -100,10 +100,10 @@ body,
     font-weight: 700;
 }
 
-/* ROW 2: MULTI-TIMEFRAME PILL STRIP (32px) */
+/* ROW 2: MULTI-TIMEFRAME PILL STRIP (30px) */
 .mtf-strip {
-    height: 32px;
-    max-height: 32px;
+    height: 30px;
+    max-height: 30px;
     padding: 0 12px;
     background: #0f1623;
     border-bottom: 1px solid #1e293b;

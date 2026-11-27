@@ -84,6 +84,17 @@ STATIC_DIR = PROJECT_ROOT / "static"
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
+@app.middleware("http")
+async def add_no_cache_headers(request: Request, call_next):
+    """Prevent browsers from serving stale cached HTML or static JS/CSS builds."""
+    response = await call_next(request)
+    path = request.url.path
+    if path == "/" or path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+    return response
+
 # State & WebSocket Connection Manager
 class ConnectionManager:
     """Manages active browser WebSocket connections for live broadcasting."""
@@ -623,11 +634,16 @@ async def startup_event():
 @app.get("/")
 def serve_index():
     """Serves the main single-page web terminal interface."""
+    headers = {
+        "Cache-Control": "no-store, no-cache, must-revalidate",
+        "Pragma": "no-cache",
+        "Expires": "0",
+    }
     index_file = STATIC_DIR / "index.html"
     if index_file.exists():
         with open(index_file, "r", encoding="utf-8") as f:
-            return HTMLResponse(content=f.read())
-    return HTMLResponse("<h2>Live Indian Market Terminal</h2><p>Static index.html loading...</p>")
+            return HTMLResponse(content=f.read(), headers=headers)
+    return HTMLResponse("<h2>Live Indian Market Terminal</h2><p>Static index.html loading...</p>", headers=headers)
 
 @app.get("/api/version")
 def get_version():

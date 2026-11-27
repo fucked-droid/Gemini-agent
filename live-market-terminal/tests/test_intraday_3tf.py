@@ -236,7 +236,7 @@ class TestIntraday3TFEngine(unittest.TestCase):
         ):
             self.assertIn(expected, html)
 
-        self.assertIn("grid-template-rows: 44px 32px 1fr;", css)
+        self.assertIn("grid-template-rows: 42px 30px 1fr;", css)
         self.assertIn("@media (max-width: 1100px)", css)
         self.assertIn("@media (max-width: 600px)", css)
         self.assertNotIn('data-tf="3m"', html)

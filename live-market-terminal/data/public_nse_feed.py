@@ -166,7 +166,12 @@ class PublicNSEFeed:
                 if price <= 0:
                     return cls._cached_quotes.get(sym)
 
-                prev_close = float(m.get("chartPreviousClose", m.get("previousClose", price)))
+                prev_close = float(
+                    m.get("previousClose")
+                    or m.get("regularMarketPreviousClose")
+                    or m.get("chartPreviousClose")
+                    or price
+                )
                 change = price - prev_close
                 change_pct = (change / prev_close * 100.0) if prev_close != 0 else 0.0
                 day_high = float(m.get("regularMarketDayHigh", price))
@@ -261,7 +266,12 @@ class PublicNSEFeed:
                 m = res.get("meta", {})
                 price = float(m.get("regularMarketPrice", 0.0))
                 if price > 0:
-                    prev_close = float(m.get("chartPreviousClose", m.get("previousClose", price)))
+                    prev_close = float(
+                    m.get("previousClose")
+                    or m.get("regularMarketPreviousClose")
+                    or m.get("chartPreviousClose")
+                    or price
+                )
                     change = price - prev_close
                     change_pct = (change / prev_close * 100.0) if prev_close != 0 else 0.0
                     day_high = float(m.get("regularMarketDayHigh", price))

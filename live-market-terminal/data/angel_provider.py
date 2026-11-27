@@ -321,10 +321,20 @@ class AngelOneProvider:
                                 f"(Token {meta['token']}, lookback={effective_days}d)."
                             )
 
-                            # Also update latest quote from the last 5m candle
+                            # Also update latest quote from the last 5m candle, comparing LTP against previous session close
                             last_bar = df.iloc[-1]
-                            prev_close = float(df.iloc[-2]["Close"]) if len(df) > 1 else float(last_bar["Close"])
                             close_p = float(last_bar["Close"])
+                            prev_close = close_p
+                            try:
+                                last_dt = pd.Timestamp(df.index[-1]).date()
+                                prev_session_df = df[df.index.map(lambda ts: pd.Timestamp(ts).date() < last_dt)]
+                                if not prev_session_df.empty:
+                                    prev_close = float(prev_session_df.iloc[-1]["Close"])
+                                elif len(df) > 1:
+                                    prev_close = float(df.iloc[0]["Open"])
+                            except Exception:
+                                if len(df) > 1:
+                                    prev_close = float(df.iloc[0]["Open"])
                             chg = close_p - prev_close
                             chg_pct = (chg / prev_close * 100.0) if prev_close != 0 else 0.0
 
@@ -339,7 +349,7 @@ class AngelOneProvider:
                                 "high": round(float(df["High"].max()), 2),
                                 "low": round(float(df["Low"].min()), 2),
                                 "open": round(float(df.iloc[0]["Open"]), 2),
-                                "close": round(close_p, 2),
+                                "close": round(prev_close, 2),
                                 "volume": int(df["Volume"].sum()) or 1000000,
                                 "timestamp": now.strftime("%Y-%m-%d %H:%M:%S IST"),
                                 "is_live": not is_market_closed,
