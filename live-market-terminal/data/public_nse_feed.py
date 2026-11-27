@@ -231,7 +231,7 @@ class PublicNSEFeed:
         if int_clean == "1m":
             y_interval = "1m"
             y_range = "2d"
-        elif int_clean in ("3m", "5m"):
+        elif int_clean == "5m":
             y_interval = "5m"
             y_range = f"{max(days, 2)}d"
         elif int_clean in ("15m", "30m"):
@@ -240,9 +240,12 @@ class PublicNSEFeed:
         elif int_clean in ("60m", "1h"):
             y_interval = "60m"
             y_range = "1mo"
+        elif int_clean in ("1d", "daily", "d"):
+            y_interval = "1d"
+            y_range = "3mo"
         else:
-            y_interval = "5m"
-            y_range = f"{max(days, 2)}d"
+            logger.warning(f"Unsupported interval '{interval}' requested from PublicNSEFeed.")
+            return None
 
         url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?interval={y_interval}&range={y_range}"
 

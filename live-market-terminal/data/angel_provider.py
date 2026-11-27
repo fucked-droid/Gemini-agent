@@ -43,6 +43,17 @@ SPOT_TOKENS = {
 }
 TOKEN_TO_SYMBOL = {v["token"]: k for k, v in SPOT_TOKENS.items()}
 
+ANGEL_INTERVAL_MAP = {
+    "1m": "ONE_MINUTE",
+    "5m": "FIVE_MINUTE",
+    "15m": "FIFTEEN_MINUTE",
+    "30m": "THIRTY_MINUTE",
+    "60m": "ONE_HOUR",
+    "1h": "ONE_HOUR",
+    "1d": "ONE_DAY",
+    "daily": "ONE_DAY",
+}
+
 
 class AngelOneProvider:
     """
@@ -107,6 +118,9 @@ class AngelOneProvider:
 
         # Cached Candles
         self.cached_candles: Dict[str, pd.DataFrame] = {}
+        self._interval_candle_cache: Dict[str, Tuple[float, pd.DataFrame]] = {}
+        self._candle_cache_ttl: float = 30.0
+        self.cached_session_summaries: Dict[str, Dict[str, Any]] = {}
 
         # Cached Options Intelligence
         self.cached_options_intelligence: Dict[str, Dict[str, Any]] = {}
@@ -171,15 +185,91 @@ class AngelOneProvider:
             return success
         return False
 
-    def fetch_startup_candles(self, days: int = 5) -> Dict[str, pd.DataFrame]:
+    @staticmethod
+    def _parse_angel_candles(raw: List[Any]) -> pd.DataFrame:
+        """Parses Angel One getCandleData rows into an IST-normalized, sorted OHLCV DataFrame."""
+        if not raw:
+            return pd.DataFrame(columns=["Open", "High", "Low", "Close", "Volume"])
+
+        df = pd.DataFrame(raw, columns=["Datetime", "Open", "High", "Low", "Close", "Volume"])
+        dt_series = pd.to_datetime(df["Datetime"], errors="coerce")
+        if dt_series.dt.tz is not None:
+            dt_series = dt_series.dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
+        df["Datetime"] = dt_series
+        df = df.dropna(subset=["Datetime"]).set_index("Datetime")
+        for col in ["Open", "High", "Low", "Close"]:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+        df["Volume"] = pd.to_numeric(df["Volume"], errors="coerce").fillna(0).astype(int)
+        df = df.sort_index()
+        df = df[~df.index.duplicated(keep="last")]
+
+        from .historical_data import HistoricalDataManager
+        return HistoricalDataManager.validate_ohlc(df)
+
+    def get_historical_candles(
+        self, symbol: str, interval: str = "5m", days: int = 5
+    ) -> Optional[pd.DataFrame]:
+        """
+        Fetches historical OHLCV candles from Angel One SmartAPI for the requested interval.
+        Supports 1m (ONE_MINUTE), 5m (FIVE_MINUTE), 15m (FIFTEEN_MINUTE),
+        30m (THIRTY_MINUTE), 1h/60m (ONE_HOUR), and 1d (ONE_DAY).
+        """
+        sym = symbol.upper()
+        tf = interval.lower()
+        angel_interval = ANGEL_INTERVAL_MAP.get(tf)
+        meta = SPOT_TOKENS.get(sym)
+        if not angel_interval or not meta:
+            return None
+
+        canonical_tf = "60m" if tf == "1h" else tf
+        cache_key = f"{sym}:{canonical_tf}"
+        now_ts = time.time()
+        cached_entry = self._interval_candle_cache.get(cache_key)
+        if cached_entry and (now_ts - cached_entry[0] < self._candle_cache_ttl):
+            return cached_entry[1].copy()
+
+        if not self.is_authenticated:
+            self.authenticate()
+        if not self.is_authenticated or not self.smart_api:
+            return None
+
+        now = get_ist_now()
+        from_dt = (now - datetime.timedelta(days=days)).strftime("%Y-%m-%d 09:15")
+        to_dt = now.strftime("%Y-%m-%d %H:%M")
+
+        try:
+            param = {
+                "exchange": meta["exchange"],
+                "symboltoken": meta["token"],
+                "interval": angel_interval,
+                "fromdate": from_dt,
+                "todate": to_dt,
+            }
+            time.sleep(0.35)
+            res = self.smart_api.getCandleData(param)
+            if res and res.get("status") and res.get("data"):
+                df = self._parse_angel_candles(res["data"])
+                if not df.empty:
+                    self._interval_candle_cache[cache_key] = (now_ts, df)
+                    if canonical_tf == "5m":
+                        self.cached_candles[sym] = df
+                    return df.copy()
+            else:
+                logger.warning(f"Angel One getCandleData returned empty/error for {sym} {angel_interval}: {res}")
+        except Exception as e:
+            logger.error(f"Angel One getCandleData failed for {sym} {angel_interval}: {e}")
+
+        return None
+
+    def fetch_startup_candles(self, days: int = 7) -> Dict[str, pd.DataFrame]:
         """
         Requirement 1:
-        Calls getCandleData (FIVE_MINUTE, last 5 days) for:
+        Calls getCandleData (FIVE_MINUTE, FIFTEEN_MINUTE, ONE_HOUR, ONE_DAY) for:
         - NIFTY 50 (99926000)
         - BANKNIFTY (99926009)
         - INDIA VIX (99926017)
-        Populates cached candles immediately so charts and indicators
-        populate on startup even when NSE is closed.
+        When market is closed, always fetches at least 7 calendar days so long weekends
+        and NSE holidays still load full prior-session bars across all timeframes.
         """
         if not self.is_authenticated:
             self.authenticate()
@@ -188,67 +278,192 @@ class AngelOneProvider:
             logger.warning("Cannot fetch startup candles: SmartAPI not authenticated.")
             return {}
 
+        mgr = get_market_status_manager()
+        is_market_closed = not mgr.is_session_active("NIFTY")
+        effective_days = max(days, 7) if is_market_closed else days
+
         now = get_ist_now()
-        from_dt = (now - datetime.timedelta(days=days)).strftime("%Y-%m-%d 09:15")
-        to_dt = now.strftime("%Y-%m-%d 15:30")
+        from_dt = (now - datetime.timedelta(days=effective_days)).strftime("%Y-%m-%d 09:15")
+        to_dt = now.strftime("%Y-%m-%d %H:%M")
+
+        startup_intervals = [
+            ("5m", "FIVE_MINUTE", effective_days),
+            ("15m", "FIFTEEN_MINUTE", max(effective_days, 15) if is_market_closed else effective_days),
+            ("60m", "ONE_HOUR", max(effective_days, 30) if is_market_closed else effective_days),
+            ("1d", "ONE_DAY", max(effective_days, 60)),
+        ]
 
         results = {}
         for sym, meta in SPOT_TOKENS.items():
-            try:
-                param = {
-                    "exchange": meta["exchange"],
-                    "symboltoken": meta["token"],
-                    "interval": "FIVE_MINUTE",
-                    "fromdate": from_dt,
-                    "todate": to_dt,
-                }
-                time.sleep(0.35)
-                res = self.smart_api.getCandleData(param)
-                if res and res.get("status") and res.get("data"):
-                    raw = res["data"]
-                    df = pd.DataFrame(raw, columns=["Datetime", "Open", "High", "Low", "Close", "Volume"])
-                    df["Datetime"] = pd.to_datetime(df["Datetime"])
-                    df.set_index("Datetime", inplace=True)
-                    for col in ["Open", "High", "Low", "Close"]:
-                        df[col] = df[col].astype(float)
-                    df["Volume"] = df["Volume"].astype(int)
-
-                    results[sym] = df
-                    self.cached_candles[sym] = df
-                    logger.info(f"Loaded {len(df)} 5-minute startup candles for {sym} (Token {meta['token']}).")
-
-                    # Also update latest quote from the last candle
-                    last_bar = df.iloc[-1]
-                    prev_close = float(df.iloc[-2]["Close"]) if len(df) > 1 else float(last_bar["Close"])
-                    close_p = float(last_bar["Close"])
-                    chg = close_p - prev_close
-                    chg_pct = (chg / prev_close * 100.0) if prev_close != 0 else 0.0
-
-                    quote_payload = {
-                        "symbol": sym,
-                        "name": meta["name"],
-                        "security_id": meta["token"],
-                        "exchange": "NSE_INDEX",
-                        "price": round(close_p, 2),
-                        "change": round(chg, 2),
-                        "change_pct": round(chg_pct, 2),
-                        "high": round(float(df["High"].max()), 2),
-                        "low": round(float(df["Low"].min()), 2),
-                        "open": round(float(df.iloc[0]["Open"]), 2),
-                        "close": round(close_p, 2),
-                        "volume": int(df["Volume"].sum()) or 1000000,
-                        "timestamp": now.strftime("%Y-%m-%d %H:%M:%S IST"),
-                        "is_live": True,
-                        "source": "ANGEL_SMARTAPI_STARTUP",
+            for canonical_tf, angel_interval, tf_days in startup_intervals:
+                try:
+                    tf_from_dt = (now - datetime.timedelta(days=tf_days)).strftime("%Y-%m-%d 09:15")
+                    param = {
+                        "exchange": meta["exchange"],
+                        "symboltoken": meta["token"],
+                        "interval": angel_interval,
+                        "fromdate": tf_from_dt if canonical_tf != "5m" else from_dt,
+                        "todate": to_dt,
                     }
-                    get_global_cache().update_quote(sym, quote_payload)
-                    get_market_status_manager().record_tick(sym)
-                else:
-                    logger.warning(f"Could not fetch candle data for {sym}: {res}")
-            except Exception as e:
-                logger.error(f"Error fetching startup candles for {sym}: {e}")
+                    time.sleep(0.35)
+                    res = self.smart_api.getCandleData(param)
+                    if res and res.get("status") and res.get("data"):
+                        df = self._parse_angel_candles(res["data"])
+                        if df.empty:
+                            continue
+
+                        self._interval_candle_cache[f"{sym}:{canonical_tf}"] = (time.time(), df)
+                        if canonical_tf == "5m":
+                            results[sym] = df
+                            self.cached_candles[sym] = df
+                            logger.info(
+                                f"Loaded {len(df)} {angel_interval} startup candles for {sym} "
+                                f"(Token {meta['token']}, lookback={effective_days}d)."
+                            )
+
+                            # Also update latest quote from the last 5m candle
+                            last_bar = df.iloc[-1]
+                            prev_close = float(df.iloc[-2]["Close"]) if len(df) > 1 else float(last_bar["Close"])
+                            close_p = float(last_bar["Close"])
+                            chg = close_p - prev_close
+                            chg_pct = (chg / prev_close * 100.0) if prev_close != 0 else 0.0
+
+                            quote_payload = {
+                                "symbol": sym,
+                                "name": meta["name"],
+                                "security_id": meta["token"],
+                                "exchange": "NSE_INDEX",
+                                "price": round(close_p, 2),
+                                "change": round(chg, 2),
+                                "change_pct": round(chg_pct, 2),
+                                "high": round(float(df["High"].max()), 2),
+                                "low": round(float(df["Low"].min()), 2),
+                                "open": round(float(df.iloc[0]["Open"]), 2),
+                                "close": round(close_p, 2),
+                                "volume": int(df["Volume"].sum()) or 1000000,
+                                "timestamp": now.strftime("%Y-%m-%d %H:%M:%S IST"),
+                                "is_live": not is_market_closed,
+                                "source": "ANGEL_SMARTAPI_STARTUP",
+                            }
+                            get_global_cache().update_quote(sym, quote_payload)
+                            mgr.record_tick(sym)
+                        else:
+                            logger.info(f"Loaded {len(df)} {angel_interval} startup candles for {sym}.")
+                    else:
+                        logger.warning(f"Could not fetch {angel_interval} candle data for {sym}: {res}")
+                except Exception as e:
+                    logger.error(f"Error fetching {angel_interval} startup candles for {sym}: {e}")
 
         return results
+
+    @staticmethod
+    def compute_last_session_summary(
+        sym: str,
+        candles_5m: Optional[pd.DataFrame],
+        candles_daily: Optional[pd.DataFrame] = None,
+        smc_analysis: Optional[Dict[str, Any]] = None,
+        indicators: Optional[Dict[str, Any]] = None,
+        last_session_date: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Computes a structured last_session_summary dictionary anchored strictly
+        to the last_trading_session_date candles.
+        """
+        if candles_5m is None or candles_5m.empty:
+            return {}
+
+        df = candles_5m.copy()
+        if not isinstance(df.index, pd.DatetimeIndex):
+            df.index = pd.to_datetime(df.index, errors="coerce")
+            df = df.dropna(subset=["Close"])
+
+        if df.empty:
+            return {}
+
+        avail_dates = sorted({d.strftime("%Y-%m-%d") for d in df.index})
+        target_date = last_session_date if (last_session_date and last_session_date in avail_dates) else avail_dates[-1]
+
+        sess_mask = df.index.strftime("%Y-%m-%d") == target_date
+        sess_df = df.loc[sess_mask]
+        if sess_df.empty:
+            target_date = avail_dates[-1]
+            sess_df = df.loc[df.index.strftime("%Y-%m-%d") == target_date]
+
+        s_open = round(float(sess_df["Open"].iloc[0]), 2)
+        s_high = round(float(sess_df["High"].max()), 2)
+        s_low = round(float(sess_df["Low"].min()), 2)
+        s_close = round(float(sess_df["Close"].iloc[-1]), 2)
+        day_range_pts = round(s_high - s_low, 2)
+
+        # Determine previous session close for net change
+        prev_df = df.loc[df.index.strftime("%Y-%m-%d") < target_date]
+        if not prev_df.empty:
+            prev_close = float(prev_df["Close"].iloc[-1])
+        elif candles_daily is not None and not candles_daily.empty and len(candles_daily) >= 2:
+            prev_close = float(candles_daily["Close"].iloc[-2])
+        else:
+            prev_close = s_open
+
+        net_change = round(s_close - prev_close, 2)
+        net_change_pct = round((net_change / prev_close) * 100.0, 2) if prev_close > 0 else 0.0
+
+        # Session VWAP anchored to target_date bars
+        vol_sum = float(sess_df["Volume"].sum()) if "Volume" in sess_df.columns else 0.0
+        if vol_sum > 0:
+            typical_price = (sess_df["High"] + sess_df["Low"] + sess_df["Close"]) / 3.0
+            closing_vwap = round(float((typical_price * sess_df["Volume"]).sum() / vol_sum), 2)
+        else:
+            ind_vwap = float((indicators or {}).get("vwap", 0.0) or 0.0)
+            closing_vwap = round(ind_vwap if ind_vwap > 0 else float(sess_df["Close"].mean()), 2)
+
+        close_vs_vwap = "ABOVE_VWAP" if s_close >= closing_vwap else "BELOW_VWAP"
+
+        # Classify session character
+        smc = smc_analysis or {}
+        has_sweep = bool(smc.get("liquidity_sweep"))
+        if has_sweep:
+            session_character = "REVERSAL_SWEEP"
+        elif day_range_pts > 0 and ((s_close - s_open) / day_range_pts) >= 0.45 and net_change > 0:
+            session_character = "TRENDING_UP"
+        elif day_range_pts > 0 and ((s_open - s_close) / day_range_pts) >= 0.45 and net_change < 0:
+            session_character = "TRENDING_DOWN"
+        else:
+            session_character = "INSIDE_RANGE_CHOP"
+
+        bull_ob = smc.get("active_bullish_ob")
+        bear_ob = smc.get("active_bearish_ob")
+        bull_fvg = smc.get("active_bullish_fvg")
+        bear_fvg = smc.get("active_bearish_fvg")
+        nearest_fvg = bull_fvg or bear_fvg
+        if bull_fvg and bear_fvg:
+            d_bull = abs(s_close - float(bull_fvg.get("consequent_encroachment", s_close)))
+            d_bear = abs(s_close - float(bear_fvg.get("consequent_encroachment", s_close)))
+            nearest_fvg = bull_fvg if d_bull <= d_bear else bear_fvg
+
+        return {
+            "symbol": sym.upper(),
+            "session_date": target_date,
+            "open": s_open,
+            "high": s_high,
+            "low": s_low,
+            "close": s_close,
+            "previous_close": round(prev_close, 2),
+            "net_change": net_change,
+            "net_change_pct": net_change_pct,
+            "day_range_pts": day_range_pts,
+            "closing_vwap": closing_vwap,
+            "close_vs_vwap": close_vs_vwap,
+            "session_character": session_character,
+            "key_levels": {
+                "PDH": s_high,
+                "PDL": s_low,
+                "PDC": s_close,
+                "session_vwap": closing_vwap,
+                "nearest_bullish_ob": bull_ob,
+                "nearest_bearish_ob": bear_ob,
+                "nearest_fvg": nearest_fvg,
+            },
+        }
 
     def resolve_nearest_nifty_future(self) -> Optional[Dict[str, Any]]:
         """
@@ -380,6 +595,7 @@ class AngelOneProvider:
 
                 def on_open(wsapp):
                     logger.info("SmartWebSocketV2 connected. Subscribing in Mode 3 (SNAP_QUOTE)...")
+                    get_market_status_manager().set_websocket_status(True, "CONNECTED")
                     token_list = [
                         {"exchangeType": 1, "tokens": ["99926000", "99926009", "99926017"]},
                     ]
@@ -397,9 +613,11 @@ class AngelOneProvider:
 
                 def on_error(wsapp, error):
                     logger.warning(f"SmartWebSocketV2 error: {error}")
+                    get_market_status_manager().set_websocket_status(False, "RECONNECTING")
 
                 def on_close(wsapp):
                     logger.info("SmartWebSocketV2 closed.")
+                    get_market_status_manager().set_websocket_status(False, "RECONNECTING")
 
                 self.ws_client.on_open = on_open
                 self.ws_client.on_data = on_data
@@ -534,7 +752,7 @@ class AngelOneProvider:
         """Loads and caches OpenAPIScripMaster.json in memory."""
         cache_file = CACHE_DIR / "OpenAPIScripMaster.json"
         if not cache_file.exists():
-            cache_file = self.scrip_master_path
+            cache_file = SCRIP_MASTER_FILE
         if not cache_file.exists():
             logger.warning(f"Scrip master JSON not found at {cache_file}")
             return []
@@ -698,19 +916,20 @@ class AngelOneProvider:
 
         try:
             # 1. Resolve Spot Prices from Cache or Candles
-            from data.market_cache import MarketCache
-            cache = MarketCache()
+            cache = get_global_cache()
 
             def get_spot(sym: str, default: float) -> float:
                 q = cache.quotes.get(sym, {})
-                ltp = q.get("ltp")
-                if ltp is not None and float(ltp) > 0:
-                    return float(ltp)
+                price = q.get("price") or q.get("ltp")
+                if price is not None and float(price) > 0:
+                    return float(price)
                 close = q.get("close")
                 if close is not None and float(close) > 0:
                     return float(close)
                 if sym in self.cached_candles and not self.cached_candles[sym].empty:
-                    return float(self.cached_candles[sym]["close"].iloc[-1])
+                    df_c = self.cached_candles[sym]
+                    close_col = "Close" if "Close" in df_c.columns else "close"
+                    return float(df_c[close_col].iloc[-1])
                 return default
 
             nifty_spot = get_spot("NIFTY", 25500.0)

@@ -66,6 +66,7 @@ class TradingDecisionEngine:
         market_status: Optional[Dict[str, Any]] = None,
         data_mode: str = "HISTORICAL",
         is_stale: bool = False,
+        last_session_summary: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Synthesizes market internals, SMC structures, and order flow.
@@ -101,6 +102,7 @@ class TradingDecisionEngine:
                 "spot_price": round(spot_price, 2) if spot_price > 0 else 0.0,
                 "instrument": sym,
                 "timeframe": timeframe,
+                "analysis_timeframes": {"trend": "1H", "setup": "15M", "entry": "5M"},
                 "fixed_entry_price": 0.0,
                 "entry_zone": err_status,
                 "stop_loss": None,
@@ -119,56 +121,14 @@ class TradingDecisionEngine:
             }
 
         # -------------------------------------------------------------
-        # STATE 2: EXECUTION LOCKED GATING (MARKET CLOSED)
+        # STATE 2: CHECK MARKET CLOSED FLAG (evaluated AFTER full MTF/SMC/VWAP analysis)
         # -------------------------------------------------------------
         is_market_closed = False
         if market_status:
             is_market_closed = bool(market_status.get("is_market_closed", False) or (market_status.get("operating_state") == "MARKET_CLOSED"))
 
-        if is_market_closed:
-            return {
-                "decision": "EXECUTION LOCKED",
-                "direction": "NONE",
-                "signal_recommendation": "EXECUTION LOCKED (MARKET CLOSED)",
-                "clean_recommendation": "EXECUTION LOCKED",
-                "trade_decision_headline": "EXECUTION LOCKED",
-                "trade_decision_sub": "Official NSE market session is closed. Real-time order execution is locked by exchange hours.",
-                "trade_decision_reasons": [
-                    f"Exchange session closed. Last verified closing price: {curr_symbol}{spot_price:,.2f}.",
-                    "Historical structures and indicator calculations preserved for review.",
-                    "System policy permanently enforces zero automated trade execution; all trading requires manual discretion.",
-                ],
-                "framework_breakdown": {
-                    "higher_timeframe_bias": {"trend": "HISTORICAL", "description": "Session closed - Historical replay"},
-                    "intraday_trend": {"structure": "HISTORICAL", "description": "Official session close preserved"},
-                    "entry_confirmation": {"is_confirmed": False, "description": "Execution locked outside trading hours"},
-                    "trade_invalidation": {"triggers": ["Market is closed"], "description": "Live execution disabled"},
-                },
-                "has_valid_setup": False,
-                "confidence_score": 0.0,
-                "confidence_pct": 0.0,
-                "spot_price": round(spot_price, 2),
-                "instrument": sym,
-                "timeframe": timeframe,
-                "fixed_entry_price": round(spot_price, 2),
-                "entry_zone": "EXECUTION LOCKED",
-                "stop_loss": None,
-                "target_levels": [],
-                "target_1": None,
-                "target_2": None,
-                "risk_reward": "N/A",
-                "risk_reward_ratio": "N/A",
-                "supporting_conditions": [f"Session closed at {curr_symbol}{spot_price:,.2f}"],
-                "invalidation_condition": "Session closed; live execution locked",
-                "invalidation_conditions": ["Session closed; live execution locked"],
-                "signal_timestamp": now_str,
-                "data_mode": data_mode,
-                "capital_advice": "MARKET CLOSED: Order placement locked until session open at 09:15 IST.",
-                "disclaimer": "Institutional analytical signals only. Zero automated order placement.",
-            }
-
         # -------------------------------------------------------------
-        # STATE 3, 4, 5: REGULAR ACTIVE SESSION EVALUATION (BUY, SELL, WAIT)
+        # STATE 3, 4, 5: FULL MULTI-TIMEFRAME, VWAP, MOMENTUM & SMC EVALUATION
         # -------------------------------------------------------------
         reasons_bullish: List[str] = []
         reasons_bearish: List[str] = []
@@ -177,19 +137,45 @@ class TradingDecisionEngine:
         bullish_score = 0
         bearish_score = 0
 
-        # 1. Multi-Timeframe Trend
+        # 1. Multi-Timeframe Trend (1H -> 15M -> 5M primary intraday hierarchy when available)
         comp_trend = mtf_data.get("composite_trend", "SIDEWAYS")
         bull_tf = mtf_data.get("bullish_timeframes", 0)
         bear_tf = mtf_data.get("bearish_timeframes", 0)
 
-        if bull_tf >= 3:
-            bullish_score += 2
-            reasons_bullish.append(f"MTF Trend Alignment: {bull_tf}/5 timeframes are Bullish.")
-        elif bear_tf >= 3:
-            bearish_score += 2
-            reasons_bearish.append(f"MTF Trend Alignment: {bear_tf}/5 timeframes are Bearish.")
+        intraday_3tf = mtf_data.get("intraday_3tf") or {}
+        tfs3 = intraday_3tf.get("timeframes", {})
+        overall_3tf = intraday_3tf.get("overall_bias", {})
+        has_3tf = bool(tfs3 and overall_3tf)
+        tf1h_dir = tfs3.get("1h", {}).get("direction", "UNAVAILABLE") if has_3tf else "UNAVAILABLE"
+        tf15m_dir = tfs3.get("15m", {}).get("direction", "UNAVAILABLE") if has_3tf else "UNAVAILABLE"
+        tf5m_sig = tfs3.get("5m", {}).get("entry_signal", "UNAVAILABLE") if has_3tf else "UNAVAILABLE"
+        mtf_3tf_unavailable = has_3tf and (
+            "UNAVAILABLE" in (tf1h_dir, tf15m_dir, tf5m_sig)
+            or overall_3tf.get("overall_direction") == "Insufficient Data"
+        )
+
+        if mtf_3tf_unavailable:
+            reasons_caution.append(
+                f"1H → 15M → 5M Data Unavailable: {overall_3tf.get('reason', 'One or more required timeframes lack sufficient confirmed candles.')}"
+            )
+        elif has_3tf:
+            if tf1h_dir == "BULLISH" and tf15m_dir == "BULLISH" and not overall_3tf.get("has_conflict", False):
+                bullish_score += 2
+                reasons_bullish.append(f"1H → 15M → 5M Alignment: {overall_3tf.get('timeframe_alignment', '1H & 15M Bullish')}.")
+            elif tf1h_dir == "BEARISH" and tf15m_dir == "BEARISH" and not overall_3tf.get("has_conflict", False):
+                bearish_score += 2
+                reasons_bearish.append(f"1H → 15M → 5M Alignment: {overall_3tf.get('timeframe_alignment', '1H & 15M Bearish')}.")
+            else:
+                reasons_caution.append(f"1H → 15M → 5M Alignment: {overall_3tf.get('timeframe_alignment', 'Mixed/Sideways')}.")
         else:
-            reasons_caution.append("MTF Trend is mixed/divergent across timeframes.")
+            if bull_tf >= 3:
+                bullish_score += 2
+                reasons_bullish.append(f"MTF Trend Alignment: {bull_tf}/5 timeframes are Bullish.")
+            elif bear_tf >= 3:
+                bearish_score += 2
+                reasons_bearish.append(f"MTF Trend Alignment: {bear_tf}/5 timeframes are Bearish.")
+            else:
+                reasons_caution.append("MTF Trend is mixed/divergent across timeframes.")
 
         # 2. VWAP Positioning
         vwap = indicators.get("vwap", spot_price)
@@ -294,9 +280,214 @@ class TradingDecisionEngine:
             is_bearish = False
             reasons_caution.append("Contradiction Filtered: Bearish intraday tick rejected against Bullish Higher-Timeframe trend.")
 
+        # Enforce 1H -> 15M -> 5M hierarchy & unavailable-timeframe safety gate
+        if mtf_3tf_unavailable:
+            is_bullish = False
+            is_bearish = False
+        elif has_3tf:
+            if is_bullish and (tf1h_dir != "BULLISH" or tf15m_dir != "BULLISH" or overall_3tf.get("has_conflict", False)):
+                is_bullish = False
+                reasons_caution.append(
+                    f"1H → 15M → 5M Hierarchy Gate: BUY blocked ({overall_3tf.get('timeframe_alignment', 'Timeframes unaligned')})."
+                )
+            if is_bearish and (tf1h_dir != "BEARISH" or tf15m_dir != "BEARISH" or overall_3tf.get("has_conflict", False)):
+                is_bearish = False
+                reasons_caution.append(
+                    f"1H → 15M → 5M Hierarchy Gate: SELL blocked ({overall_3tf.get('timeframe_alignment', 'Timeframes unaligned')})."
+                )
+
         # Proper Entry vs Overextended Check
         dist_from_vwap_pts = abs(spot_price - vwap)
         is_stretched = dist_from_vwap_pts > (atr * 1.5)
+
+        if is_market_closed:
+            # Build Next-Day Trading Game Plan & Prediction while keeping live execution locked
+            struct_state = market_structure.get("structure_state", "NEUTRAL") if market_structure else "NEUTRAL"
+            if "BULLISH" in struct_state:
+                ms_label = "Bullish"
+            elif "BEARISH" in struct_state:
+                ms_label = "Bearish"
+            else:
+                ms_label = "Neutral"
+
+            if mtf_3tf_unavailable:
+                htf_bias_trend = "UNAVAILABLE"
+                htf_bias_desc = f"1H: {tf1h_dir} | 15M: {tf15m_dir} | 5M: {tf5m_sig} (Insufficient/Unavailable timeframe data)"
+            elif has_3tf:
+                htf_bias_trend = tf1h_dir
+                htf_bias_desc = (
+                    f"1H (Trend): {tf1h_dir} | 15M (Setup): {tf15m_dir} | 5M (Entry): {tf5m_sig} "
+                    f"({overall_3tf.get('timeframe_alignment', comp_trend)})"
+                )
+            else:
+                htf_bias_trend = "BULLISH" if bull_tf >= 3 else ("BEARISH" if bear_tf >= 3 else "MIXED / NEUTRAL")
+                htf_bias_desc = f"{bull_tf}/5 Bullish, {bear_tf}/5 Bearish timeframes ({comp_trend})"
+
+            intraday_desc = f"Price {'above' if spot_price >= vwap else 'below'} Session VWAP ({curr_symbol}{vwap:,.1f}) | {ms_label} Structure"
+
+            # Projected next-day bias from 1H/15M structure + closing VWAP position + SMC setup
+            if (has_3tf and tf1h_dir == "BULLISH" and tf15m_dir == "BULLISH") or (bullish_score >= bearish_score + 2 and spot_price >= vwap):
+                projected_bias = "BULLISH"
+            elif (has_3tf and tf1h_dir == "BEARISH" and tf15m_dir == "BEARISH") or (bearish_score >= bullish_score + 2 and spot_price <= vwap):
+                projected_bias = "BEARISH"
+            elif bullish_score > bearish_score + 1 and spot_price > vwap * 1.0005:
+                projected_bias = "BULLISH"
+            elif bearish_score > bullish_score + 1 and spot_price < vwap * 0.9995:
+                projected_bias = "BEARISH"
+            else:
+                projected_bias = "RANGEBOUND / NEUTRAL"
+
+            # Calibrated confidence score strictly between 50% and 85%
+            score_gap = abs(bullish_score - bearish_score)
+            aligned_bonus = 6.0 if (has_3tf and not overall_3tf.get("has_conflict", False) and tf1h_dir == tf15m_dir and tf1h_dir in ("BULLISH", "BEARISH")) else 0.0
+            smc_bonus = 4.0 if (smc_data and smc_data.get("has_smc_setup")) else 0.0
+            calibrated_conf = round(min(85.0, max(50.0, 52.0 + (score_gap * 4.5) + aligned_bonus + smc_bonus)), 1)
+
+            key_levels = (last_session_summary or {}).get("key_levels", {})
+            pdh = float(key_levels.get("PDH") or (market_structure or {}).get("nearest_resistance") or (spot_price + tight_risk))
+            pdl = float(key_levels.get("PDL") or (market_structure or {}).get("nearest_support") or (spot_price - tight_risk))
+            session_vwap = float(key_levels.get("session_vwap") or vwap or spot_price)
+
+            bull_res = round(max(pdh, spot_price + tight_risk * 0.4), 2)
+            bull_t1 = round(bull_res + max(atr * 1.5, spot_price * 0.004), 2)
+            bull_t2 = round(bull_res + max(atr * 2.5, spot_price * 0.007), 2)
+            bull_sl = round(min(session_vwap, bull_res - max(atr * 0.9, spot_price * 0.0025)), 2)
+
+            bear_sup = round(min(pdl, spot_price - tight_risk * 0.4), 2)
+            bear_t1 = round(bear_sup - max(atr * 1.5, spot_price * 0.004), 2)
+            bear_t2 = round(bear_sup - max(atr * 2.5, spot_price * 0.007), 2)
+
+            chop_low = round(min(pdl, session_vwap - tight_risk * 0.35), 2)
+            chop_high = round(max(pdh, session_vwap + tight_risk * 0.35), 2)
+            if chop_high <= chop_low:
+                chop_low = round(spot_price - tight_risk * 0.6, 2)
+                chop_high = round(spot_price + tight_risk * 0.6, 2)
+
+            bullish_scenario = (
+                f"Sustained 15m close above PDH / Resistance {curr_symbol}{bull_res:,.2f} opens upside toward "
+                f"{curr_symbol}{bull_t1:,.2f} (Target 1) and {curr_symbol}{bull_t2:,.2f} (Target 2); "
+                f"invalidation below {curr_symbol}{bull_sl:,.2f}."
+            )
+            bearish_scenario = (
+                f"Rejection at {curr_symbol}{bull_res:,.2f} or breakdown below PDL {curr_symbol}{bear_sup:,.2f} "
+                f"opens downside toward {curr_symbol}{bear_t1:,.2f} (Target 1) and {curr_symbol}{bear_t2:,.2f} (Target 2)."
+            )
+            no_trade_zone = (
+                f"{curr_symbol}{chop_low:,.2f} – {curr_symbol}{chop_high:,.2f} "
+                f"(Chop range between support & resistance; avoid intraday entries at open until clean 15m breakout)."
+            )
+
+            target_session_date = (market_status or {}).get("next_trading_session_date") or ""
+            next_day_prediction = {
+                "target_session_date": target_session_date,
+                "projected_bias": projected_bias,
+                "confidence_pct": calibrated_conf,
+                "bullish_scenario": bullish_scenario,
+                "bearish_scenario": bearish_scenario,
+                "no_trade_zone": no_trade_zone,
+                "bullish_trigger_level": bull_res,
+                "bearish_trigger_level": bear_sup,
+                "no_trade_zone_low": chop_low,
+                "no_trade_zone_high": chop_high,
+            }
+
+            bias_short = "RANGEBOUND" if "RANGEBOUND" in projected_bias else projected_bias
+            headline = f"NEXT SESSION PLAN: {bias_short} (MARKET CLOSED)"
+
+            sess_date_lbl = (last_session_summary or {}).get("session_date") or (market_status or {}).get("trading_session_date", "Last Session")
+            sess_char_lbl = (last_session_summary or {}).get("session_character", ms_label)
+            plan_reasons = [
+                f"Last Session ({sess_date_lbl}) closed at {curr_symbol}{spot_price:,.2f} ({'Above' if spot_price >= session_vwap else 'Below'} VWAP {curr_symbol}{session_vwap:,.2f}) | Character: {sess_char_lbl}.",
+                f"MTF & SMC Context: {htf_bias_desc} | SMC Setup: {smc_setup_type.replace('_', ' ')}.",
+                f"Bullish Plan: {bullish_scenario}",
+                f"Bearish Plan: {bearish_scenario}",
+                f"No-Trade Chop Zone: {no_trade_zone}",
+            ]
+
+            smc_setup_payload = {
+                "setup_type": smc_setup_type if smc_setup_type != "NONE" else "HISTORICAL_REVIEW",
+                "fixed_entry_price": smc_data.get("fixed_entry_price", round(spot_price, 2)) if smc_data else round(spot_price, 2),
+                "why_it_works": smc_why_works if smc_why_works else [
+                    f"Last session closed at {curr_symbol}{spot_price:,.2f} vs Session VWAP {curr_symbol}{session_vwap:,.2f}."
+                ],
+                "reversal_risk": smc_reversal,
+                "reference_label": "HISTORICAL / REFERENCE ONLY",
+            }
+
+            all_reasons = (
+                ([f"[SMC] {w}" for w in smc_why_works] if smc_why_works else [])
+                + [f"[+] {r}" for r in reasons_bullish]
+                + [f"[-] {r}" for r in reasons_bearish]
+                + [f"[!] {r}" for r in reasons_caution]
+            ) or [plan_reasons[0]]
+
+            return {
+                "decision": "EXECUTION LOCKED",
+                "direction": "NONE",
+                "signal_recommendation": f"NEXT SESSION PLAN: {bias_short}",
+                "clean_recommendation": "EXECUTION LOCKED",
+                "trade_decision_headline": headline,
+                "historical_reference_label": "HISTORICAL / REFERENCE ONLY",
+                "is_market_closed": True,
+                "trade_decision_sub": f"Market closed. Execution locked; next-session {bias_short} playbook prepared for {target_session_date or 'next open'}.",
+                "trade_decision_reasons": plan_reasons,
+                "framework_breakdown": {
+                    "higher_timeframe_bias": {
+                        "trend": htf_bias_trend,
+                        "composite_trend": comp_trend,
+                        "bullish_timeframes": bull_tf,
+                        "bearish_timeframes": bear_tf,
+                        "description": htf_bias_desc,
+                    },
+                    "intraday_trend": {
+                        "structure": ms_label,
+                        "vwap_price": round(vwap, 2),
+                        "is_above_vwap": spot_price >= vwap,
+                        "description": intraday_desc,
+                    },
+                    "entry_confirmation": {
+                        "is_confirmed": False,
+                        "setup_type": smc_setup_type,
+                        "fixed_entry_price": round(bull_res if projected_bias == "BULLISH" else (bear_sup if projected_bias == "BEARISH" else spot_price), 2),
+                        "buyer_percentage": round(buyer_pct, 1),
+                        "description": f"Execution locked (market closed). Watch {curr_symbol}{bull_res:,.2f} (Bull) / {curr_symbol}{bear_sup:,.2f} (Bear) at next open.",
+                    },
+                    "trade_invalidation": {
+                        "invalidation_price": bull_sl,
+                        "triggers": ["Market is closed; fresh orders disabled", f"No-trade chop zone: {curr_symbol}{chop_low:,.2f} – {curr_symbol}{chop_high:,.2f}"],
+                        "description": "Live execution disabled outside session hours; conditional levels active at next open.",
+                    },
+                },
+                "has_valid_setup": False,
+                "market_structure_label": ms_label,
+                "confidence_score": calibrated_conf,
+                "confidence_pct": calibrated_conf,
+                "spot_price": round(spot_price, 2),
+                "instrument": sym,
+                "timeframe": timeframe,
+                "analysis_timeframes": {"trend": "1H", "setup": "15M", "entry": "5M"},
+                "fixed_entry_price": 0.0,
+                "entry_zone": "EXECUTION LOCKED — NEXT SESSION PLAN READY",
+                "stop_loss": None,
+                "target_levels": [],
+                "target_1": None,
+                "target_2": None,
+                "risk_reward": "N/A",
+                "risk_reward_ratio": "N/A",
+                "bullish_reclaim_trigger": bull_res,
+                "downside_liquidity_zone": bear_sup,
+                "supporting_conditions": all_reasons,
+                "invalidation_condition": "Session closed; fresh orders disabled",
+                "invalidation_conditions": ["Session closed; fresh orders disabled"],
+                "signal_timestamp": now_str,
+                "data_mode": data_mode,
+                "reasons": all_reasons,
+                "smc_setup": smc_setup_payload,
+                "next_day_prediction": next_day_prediction,
+                "last_session_summary": last_session_summary or {},
+                "capital_advice": f"MARKET CLOSED — NEXT SESSION BIAS: {projected_bias} ({calibrated_conf:.0f}% conf). Wait for next open trigger.",
+                "disclaimer": "Institutional analytical signals only. Zero automated order placement.",
+            }
 
         if is_bullish:
             decision = "BUY"
@@ -428,8 +619,18 @@ class TradingDecisionEngine:
 
         has_valid_setup = (decision in ("BUY", "SELL"))
 
-        htf_bias_trend = "BULLISH" if bull_tf >= 3 else ("BEARISH" if bear_tf >= 3 else "MIXED / NEUTRAL")
-        htf_bias_desc = f"{bull_tf}/5 Bullish, {bear_tf}/5 Bearish timeframes ({comp_trend})"
+        if mtf_3tf_unavailable:
+            htf_bias_trend = "UNAVAILABLE"
+            htf_bias_desc = f"1H: {tf1h_dir} | 15M: {tf15m_dir} | 5M: {tf5m_sig} (Insufficient/Unavailable timeframe data)"
+        elif has_3tf:
+            htf_bias_trend = tf1h_dir
+            htf_bias_desc = (
+                f"1H (Trend): {tf1h_dir} | 15M (Setup): {tf15m_dir} | 5M (Entry): {tf5m_sig} "
+                f"({overall_3tf.get('timeframe_alignment', comp_trend)})"
+            )
+        else:
+            htf_bias_trend = "BULLISH" if bull_tf >= 3 else ("BEARISH" if bear_tf >= 3 else "MIXED / NEUTRAL")
+            htf_bias_desc = f"{bull_tf}/5 Bullish, {bear_tf}/5 Bearish timeframes ({comp_trend})"
         intraday_desc = f"Price {'above' if spot_price > vwap else 'below'} Session VWAP ({curr_symbol}{vwap:,.1f}) | {ms_label} Structure"
 
         if has_valid_setup and decision == "BUY":
@@ -515,6 +716,7 @@ class TradingDecisionEngine:
             "spot_price": round(spot_price, 2),
             "instrument": sym,
             "timeframe": timeframe,
+            "analysis_timeframes": {"trend": "1H", "setup": "15M", "entry": "5M"},
             "fixed_entry_price": fixed_entry,
             "entry_zone": entry_zone_str,
             "stop_loss": stop_loss,

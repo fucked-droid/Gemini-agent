@@ -400,8 +400,12 @@ class DhanClient:
                         last_row = df.iloc[-1]
                         prev_row = df.iloc[-2] if len(df) > 1 else last_row
 
-                        price = float(last_row.get("Close", last_row.get("close", 25144.30)))
-                        prev_close = float(prev_row.get("Close", prev_row.get("close", price)))
+                        raw_close = last_row.get("Close", last_row.get("close"))
+                        if raw_close is None or pd.isna(raw_close) or float(raw_close) <= 0:
+                            continue
+                        price = float(raw_close)
+                        raw_prev = prev_row.get("Close", prev_row.get("close"))
+                        prev_close = float(raw_prev) if (raw_prev is not None and not pd.isna(raw_prev) and float(raw_prev) > 0) else price
                         change = price - prev_close
                         change_pct = (change / prev_close * 100.0) if prev_close != 0 else 0.0
 
@@ -431,25 +435,26 @@ class DhanClient:
                 except Exception as e:
                     logger.warning(f"Error reading offline data for {symbol} from {master_file}: {e}")
 
-        # Deterministic default fallback (realistic verified values)
-        canonical_prices = {"NIFTY": 25144.30, "BANKNIFTY": 61034.10, "INDIAVIX": 15.50}
-        p = canonical_prices.get(symbol, 25000.0)
+        # Never fabricate prices when live and offline master data are unavailable.
+        # Return an explicit UNAVAILABLE quote payload.
         return {
             "symbol": meta["symbol"],
             "name": meta["name"],
             "security_id": meta["security_id"],
             "exchange": meta["exchange"],
-            "price": p,
-            "change": 0.0,
-            "change_pct": 0.0,
-            "high": p * 1.005,
-            "low": p * 0.995,
-            "open": p,
-            "close": p,
-            "volume": 1000000,
-            "timestamp": get_ist_now().strftime("%Y-%m-%d %H:%M:%S IST"),
+            "price": None,
+            "change": None,
+            "change_pct": None,
+            "high": None,
+            "low": None,
+            "open": None,
+            "close": None,
+            "volume": 0,
+            "timestamp": None,
             "is_live": False,
-            "source": "OFFLINE_CANONICAL_FALLBACK",
+            "status": "UNAVAILABLE",
+            "data_mode": "UNAVAILABLE",
+            "source": "UNAVAILABLE",
         }
 
     def get_historical_candles(
@@ -469,6 +474,8 @@ class DhanClient:
         if getattr(self, "_free_adapter", None) and self._free_adapter.is_connected:
             candles = self._free_adapter.get_historical_candles(meta["symbol"], interval=interval, days=days)
             if candles is not None and not candles.empty:
+                candles.attrs["data_source_tag"] = "ANGEL_ONE"
+                candles.attrs["is_synthetic"] = False
                 return candles
 
         # Attempt live API if authenticated
@@ -485,6 +492,8 @@ class DhanClient:
                 if resp.status_code == 200:
                     df = self._parse_chart_candles(resp.json())
                     if df is not None and not df.empty:
+                        df.attrs["data_source_tag"] = "DHANHQ"
+                        df.attrs["is_synthetic"] = False
                         return df
             except Exception as e:
                 logger.warning(f"Failed to fetch live candles for {symbol}: {e}")
@@ -494,6 +503,8 @@ class DhanClient:
             from .public_nse_feed import PublicNSEFeed
             df_public = PublicNSEFeed.get_historical_candles(meta["symbol"], interval=interval, days=days)
             if df_public is not None and not df_public.empty:
+                df_public.attrs["data_source_tag"] = "PUBLIC_NSE"
+                df_public.attrs["is_synthetic"] = False
                 return df_public
         except Exception as e:
             logger.debug(f"Public candles fallback failed for {symbol}: {e}")
@@ -546,6 +557,8 @@ class DhanClient:
                         df_res = df_p[cols].copy()
                         if "Volume" not in df_res.columns:
                             df_res["Volume"] = 1000000
+                        df_res.attrs["data_source_tag"] = "HISTORICAL_PARQUET"
+                        df_res.attrs["is_synthetic"] = False
                         return df_res.tail(days if days > 0 else 100)
                     except Exception as exc:
                         logger.warning(f"Failed to read daily master for {symbol}: {exc}")
@@ -589,4 +602,6 @@ class DhanClient:
             },
             index=pd.DatetimeIndex(times, name="Datetime"),
         )
+        df.attrs["data_source_tag"] = "DEMO — SYNTHETIC"
+        df.attrs["is_synthetic"] = True
         return df

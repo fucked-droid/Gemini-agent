@@ -66,14 +66,41 @@ class MarketCache:
         self._initialized = True
         self._load_from_snapshot()
 
-    def update_quote(self, symbol: str, quote: Dict[str, Any]):
-        """Updates quote for an instrument."""
+    def update_quote(self, symbol: str, quote: Dict[str, Any]) -> bool:
+        """
+        Updates quote for an instrument.
+        Prevents duplicate or out-of-order updates (when quote_epoch is provided)
+        from overwriting newer cached data, and avoids overwriting a valid quote
+        with an UNAVAILABLE placeholder.
+        """
+        if not isinstance(quote, dict):
+            return False
         with self.lock:
             sym_upper = symbol.upper()
+            existing = self.quotes.get(sym_upper)
+
+            # Never overwrite an existing valid quote with an UNAVAILABLE placeholder
+            if quote.get("status") == "UNAVAILABLE" or quote.get("price") is None:
+                if existing and existing.get("price") is not None and existing.get("status") != "UNAVAILABLE":
+                    return False
+                self.quotes[sym_upper] = quote
+                return True
+
+            # Enforce monotonic ordering when quote_epoch is present
+            new_epoch = quote.get("quote_epoch")
+            existing_epoch = existing.get("quote_epoch") if isinstance(existing, dict) else None
+            if new_epoch is not None and existing_epoch is not None:
+                try:
+                    if float(new_epoch) <= float(existing_epoch):
+                        return False
+                except (TypeError, ValueError):
+                    pass
+
             self.quotes[sym_upper] = quote
             self.system_status["last_refresh_timestamp"] = time.time()
             if quote.get("is_live", False):
                 get_market_status_manager().record_tick(sym_upper)
+            return True
 
     def update_tick(self, security_id: str, ltp: float, volume: int = 0):
         """Processes live WebSocket tick."""

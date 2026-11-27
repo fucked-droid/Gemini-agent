@@ -214,5 +214,92 @@ class TestSMCAnalyzer(unittest.TestCase):
         self.assertTrue(all(np.isfinite(x) for x in struct["swing_highs"]))
         self.assertTrue(all(np.isfinite(x) for x in struct["swing_lows"]))
 
+    def test_zero_width_and_invalid_order_blocks(self):
+        # 1. Zero-width candles (High == Low) must NEVER become an order block
+        df_zero = pd.DataFrame({
+            "Open": [25784.75, 25784.75, 25800.0, 25810.0, 25820.0],
+            "High": [25784.75, 25784.75, 25805.0, 25815.0, 25825.0],
+            "Low":  [25784.75, 25784.75, 25795.0, 25805.0, 25815.0],
+            "Close":[25784.75, 25784.75, 25800.0, 25810.0, 25820.0],
+            "Volume":[1000] * 5
+        })
+        obs = SMCAnalyzer.detect_order_blocks(df_zero, {})
+        # None of the zero-range candles should be accepted as order blocks
+        for ob in obs["bullish_obs"]:
+            self.assertGreater(ob["ob_top"], ob["ob_low"])
+            self.assertNotEqual(ob["ob_top"], 25784.75)
+
+    def test_fvg_mitigation_and_encroachment_states(self):
+        # Bullish FVG where subsequent price dips into gap (partial fill) and invalidates
+        df_fvg = pd.DataFrame({
+            "Open":  [25000, 25010, 25060, 25080, 25020],
+            "High":  [25020, 25070, 25090, 25085, 25035],
+            "Low":   [24990, 25010, 25050, 25030, 25010],
+            "Close": [25015, 25065, 25080, 25040, 25015],
+            "Volume": [1000] * 5
+        })
+        res = SMCAnalyzer.detect_fair_value_gaps(df_fvg)
+        self.assertTrue(len(res["bullish_fvgs"]) > 0)
+        fvg = res["bullish_fvgs"][0]
+        self.assertEqual(fvg["consequent_encroachment"], round((25020 + 25050) / 2.0, 2))
+        self.assertIn("state", fvg)
+        self.assertIn("mitigation_pct", fvg)
+
+    def test_reversal_probability_and_why_it_works_evidence(self):
+        # Test with verified VWAP and CVD
+        order_flow = {
+            "is_cvd_available": True,
+            "session_cvd": 5420,
+            "cvd_change": 1200,
+            "buyer_percentage": 58.4,
+            "seller_percentage": 41.6,
+            "order_flow_state": "STRONG_BULLISH_FLOW",
+            "divergence": "NONE",
+        }
+        res = SMCAnalyzer.analyze_smc(self.df, vwap=25000.0, order_flow=order_flow)
+        self.assertTrue(res["has_smc_setup"])
+        why = res["details_why_it_works"]
+        self.assertTrue(any("VWAP RELATIONSHIP" in w for w in why))
+        self.assertTrue(any("CVD FLOW" in w for w in why))
+        self.assertTrue(any("MARKET STRUCTURE" in w for w in why))
+
+        # Reversal risk should have explicit probability factors
+        rev = res["reversal_risk"]
+        self.assertIsNotNone(rev["chance_pct"])
+        self.assertIn("factors", rev)
+        self.assertGreater(len(rev["factors"]), 0)
+
+        # Test with missing order flow and VWAP -> should display Insufficient Data rather than assumption
+        res_missing = SMCAnalyzer.analyze_smc(self.df, vwap=None, order_flow=None)
+        why_missing = res_missing["details_why_it_works"]
+        self.assertTrue(any("Insufficient Data" in w for w in why_missing))
+
+    def test_bos_choch_candle_close_confirmation(self):
+        from analytics.market_structure import MarketStructureAnalyzer
+        # Setup uptrend: prev_sh = 100, last_sh = 110. prev_sl = 80, last_sl = 90
+        # Candle 1: High reaches 115, but Close is 108 (wick only -> PENDING, not CONFIRMED)
+        df_wick = pd.DataFrame({
+            "Open": [80, 100, 90, 110, 85, 95, 105, 106, 107, 108],
+            "High": [85, 102, 92, 112, 88, 98, 106, 107, 108, 115],
+            "Low":  [78, 98,  88, 108, 82, 92, 100, 101, 102, 102],
+            "Close":[82, 100, 90, 110, 86, 96, 104, 105, 106, 108],
+            "Volume":[1000] * 10
+        })
+        swings = {
+            "swing_highs": [{"price": 100.0, "index": 1}, {"price": 110.0, "index": 3}],
+            "swing_lows":  [{"price": 80.0, "index": 0}, {"price": 90.0, "index": 2}]
+        }
+        res_wick = SMCAnalyzer.detect_bos_and_choch(df_wick, swings)
+        # BOS must be PENDING, not CONFIRMED
+        self.assertFalse(res_wick["bos"]["confirmed"])
+        self.assertEqual(res_wick["bos"]["status"], "PENDING")
+
+        # Candle 2: Close reaches 114 (body closed above last_sh -> CONFIRMED)
+        df_close = df_wick.copy()
+        df_close.loc[df_close.index[-1], "Close"] = 114.0
+        res_close = SMCAnalyzer.detect_bos_and_choch(df_close, swings)
+        self.assertTrue(res_close["bos"]["confirmed"])
+        self.assertEqual(res_close["bos"]["status"], "CONFIRMED")
+
 if __name__ == "__main__":
     unittest.main()

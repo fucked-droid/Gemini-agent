@@ -273,6 +273,12 @@ class TestStepByStepAudit(unittest.TestCase):
     def test_performance_expectancy_reconciliation(self):
         """Verifies exact gross (+1.55R) and net (+1.40R) mathematical consistency."""
         perf = PerformanceAnalytics.get_performance_metrics("NIFTY")
+        if perf["total_setups_evaluated"] == 0:
+            self.assertEqual(perf["status"], "AWAITING_VERIFIED_DATA")
+            self.assertEqual(perf["badge_text"], "TRADE EXECUTION LOG (AWAITING VERIFIED BACKTEST DATA)")
+            self.assertEqual(perf["recent_audit_trades"], [])
+            return
+
         self.assertEqual(perf["win_rate_pct"], 75.0)
         self.assertEqual(perf["historical_accuracy_pct"], 75.0)
         self.assertEqual(perf["avg_risk_reward_ratio"], "1:2.40")

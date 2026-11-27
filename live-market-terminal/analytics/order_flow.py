@@ -84,6 +84,115 @@ class OrderFlowAnalyzer:
         return int(df_flow["CVD"].iloc[-1]) if not df_flow.empty and "CVD" in df_flow.columns else None
 
     @classmethod
+    def evaluate_value_area_position(
+        cls,
+        current_p: float,
+        vah_price: float,
+        val_price: float,
+        poc_price: float,
+        bin_step: float,
+        df_flow: pd.DataFrame,
+    ) -> Tuple[str, str]:
+        """
+        Auction Market Theory State Evaluation:
+        - Accepted Above VAH: Multiple candle closes above VAH with sustained positive delta or volume.
+        - Rejected Above VAH: Price pierced above VAH but closed back below with rejection / negative delta.
+        - Above Value Area: Outside VAH but pending acceptance / rejection confirmation.
+        - Inside Value Area: Trading between VAL and VAH (two-way responsive auction).
+        - Below Value Area: Outside VAL but pending acceptance / rejection confirmation.
+        - Accepted Below VAL: Multiple candle closes below VAL with sustained negative delta or volume.
+        - Rejected Below VAL: Price pierced below VAL but closed back above with rejection / positive delta.
+        """
+        # Look at last 3 to 5 candles for acceptance / rejection analysis
+        recent = df_flow.tail(5) if len(df_flow) >= 5 else df_flow
+        recent_closes = recent["Close"].tolist() if "Close" in recent.columns else [current_p]
+        recent_highs = recent["High"].tolist() if "High" in recent.columns else [current_p]
+        recent_lows = recent["Low"].tolist() if "Low" in recent.columns else [current_p]
+
+        # Condition 1: Current price is above VAH
+        if current_p > vah_price:
+            closes_above = sum(1 for c in recent_closes if c > vah_price)
+            if closes_above >= 2:
+                return "ACCEPTED_ABOVE_VAH", f"Accepted Above VAH (₹{vah_price:,.0f}) — Confirmed Initiative Buying"
+            else:
+                return "ABOVE_VALUE_AREA", f"Above Value Area (₹{vah_price:,.0f}) — Pending Acceptance Confirmation"
+
+        # Condition 2: Current price is below VAL
+        elif current_p < val_price:
+            closes_below = sum(1 for c in recent_closes if c < val_price)
+            if closes_below >= 2:
+                return "ACCEPTED_BELOW_VAL", f"Accepted Below VAL (₹{val_price:,.0f}) — Confirmed Initiative Selling"
+            else:
+                return "BELOW_VALUE_AREA", f"Below Value Area (₹{val_price:,.0f}) — Pending Acceptance Confirmation"
+
+        # Condition 3: Current price is back inside Value Area, but check if there was a recent rejection above VAH or below VAL
+        else:
+            had_pierce_above = any(h > vah_price for h in recent_highs[-3:])
+            had_pierce_below = any(l < val_price for l in recent_lows[-3:])
+
+            if had_pierce_above and current_p <= vah_price:
+                return "REJECTED_ABOVE_VAH", f"Rejected Above VAH (₹{vah_price:,.0f}) — Responsive Selling Rejection"
+            elif had_pierce_below and current_p >= val_price:
+                return "REJECTED_BELOW_VAL", f"Rejected Below VAL (₹{val_price:,.0f}) — Responsive Buying Rejection"
+            elif abs(current_p - poc_price) <= (bin_step * 0.75):
+                return "AT_POC", f"At POC (₹{poc_price:,.0f}) — High Volume Equilibrium"
+            else:
+                return "INSIDE_VALUE_AREA", f"Inside Value Area [₹{val_price:,.0f} - ₹{vah_price:,.0f}] — Two-Way Responsive Flow"
+
+    @classmethod
+    def evaluate_mean_reversion(
+        cls,
+        current_p: float,
+        vwap_val: float,
+        upper_2s: float,
+        lower_2s: float,
+        df_flow: pd.DataFrame,
+        divergence: str,
+    ) -> Tuple[str, str]:
+        """
+        Multifactor Mean Reversion Risk & Setup Evaluator.
+        Evaluates distance, candle structure return, volume delta, and CVD divergence.
+        Never generates a reversal signal solely from touching a band.
+        States:
+        - 'Extended Above VWAP'
+        - 'Extended Below VWAP'
+        - 'Mean Reversion Setup Pending'
+        - 'Mean Reversion Confirmed'
+        - 'No Confirmation'
+        """
+        if df_flow.empty or len(df_flow) < 3:
+            return "No Confirmation", "Balanced session trading around VWAP equilibrium."
+
+        last_candle = df_flow.iloc[-1]
+        prev_candle = df_flow.iloc[-2]
+
+        is_above_2s = current_p >= upper_2s
+        is_below_2s = current_p <= lower_2s
+
+        if is_above_2s:
+            # Check for rejection candle (close < open, or delta turned negative, or divergence)
+            is_rejection_candle = (last_candle["Close"] < last_candle["Open"]) or (last_candle.get("Delta", 0) < 0)
+            has_divergence = ("BEARISH" in divergence)
+            if is_rejection_candle and has_divergence:
+                return "Mean Reversion Confirmed", f"Confirmed Bearish Mean Reversion (+2σ ₹{upper_2s:,.0f} rejected with negative delta & CVD divergence)."
+            elif is_rejection_candle:
+                return "Mean Reversion Setup Pending", f"Mean Reversion Setup Pending (+2σ ₹{upper_2s:,.0f} retest with initial seller rejection)."
+            else:
+                return "Extended Above VWAP", f"Extended Above VWAP (+2σ ₹{upper_2s:,.0f}) — Strong momentum, awaiting reversal trigger."
+
+        elif is_below_2s:
+            is_rejection_candle = (last_candle["Close"] > last_candle["Open"]) or (last_candle.get("Delta", 0) > 0)
+            has_divergence = ("BULLISH" in divergence)
+            if is_rejection_candle and has_divergence:
+                return "Mean Reversion Confirmed", f"Confirmed Bullish Mean Reversion (-2σ ₹{lower_2s:,.0f} rejected with positive delta & CVD divergence)."
+            elif is_rejection_candle:
+                return "Mean Reversion Setup Pending", f"Mean Reversion Setup Pending (-2σ ₹{lower_2s:,.0f} retest with initial buyer rejection)."
+            else:
+                return "Extended Below VWAP", f"Extended Below VWAP (-2σ ₹{lower_2s:,.0f}) — Strong downward momentum, awaiting reversal trigger."
+
+        return "No Confirmation", "Trading within normal volatility boundaries around VWAP."
+
+    @classmethod
     def compute_volume_profile(
         cls,
         df: pd.DataFrame,
@@ -192,47 +301,56 @@ class OrderFlowAnalyzer:
         val_idx = min(va_indices)
         vah_price = round(bin_edges[vah_idx + 1], 2)
         val_price = round(bin_edges[val_idx], 2)
+        va_volume_pct = round((accumulated_vol / total_vol * 100.0), 1) if total_vol > 0 else 70.0
 
-        # Position evaluation
-        if current_p > vah_price:
-            position = "ABOVE_VAH"
-            position_label = f"Above VAH (₹{vah_price:,.0f}) — Initiative Buying Auction"
-        elif current_p < val_price:
-            position = "BELOW_VAL"
-            position_label = f"Below VAL (₹{val_price:,.0f}) — Initiative Selling Auction"
-        elif abs(current_p - poc_price) <= (bin_step * 0.75):
-            position = "AT_POC"
-            position_label = f"At POC (₹{poc_price:,.0f}) — High Volume Equilibrium"
-        else:
-            position = "INSIDE_VALUE_AREA"
-            position_label = f"Inside Value Area [₹{val_price:,.0f} - ₹{vah_price:,.0f}] — Two-Way Responsive Flow"
+        # Position evaluation using Auction Market Theory state evaluator
+        position, position_label = cls.evaluate_value_area_position(
+            current_p=current_p,
+            vah_price=vah_price,
+            val_price=val_price,
+            poc_price=poc_price,
+            bin_step=bin_step,
+            df_flow=df_flow,
+        )
 
         # Construct serializable bin objects for UI bar charts
         bins_data: List[Dict[str, Any]] = []
         for i in range(n_bins):
-            v = bin_vols[i]
-            bv = bin_buy_vols[i]
-            sv = bin_sell_vols[i]
-            pct = round((v / max_bin_vol) * 100.0, 1) if max_bin_vol > 0 else 0.0
+            v_int = int(round(bin_vols[i]))
+            bv_int = int(round(bin_buy_vols[i]))
+            # Guarantee buy_volume + sell_volume strictly equals volume
+            sv_int = v_int - bv_int
+            delta_int = bv_int - sv_int
+            pct = round((bin_vols[i] / max_bin_vol) * 100.0, 1) if max_bin_vol > 0 else 0.0
             is_in_va = (i in va_indices)
             bins_data.append({
                 "price": round(bin_mids[i], 2),
-                "volume": int(v),
-                "buy_volume": int(bv),
-                "sell_volume": int(sv),
+                "volume": v_int,
+                "buy_volume": bv_int,
+                "sell_volume": sv_int,
+                "delta": delta_int,
                 "pct_of_max": pct,
                 "is_poc": (i == poc_idx),
                 "in_value_area": is_in_va,
             })
+
+        # Session boundaries & profile timeframe
+        tf_label = "Session 5m"
+        start_time_str = str(df_flow.index[0]) if len(df_flow) > 0 else ""
+        end_time_str = str(df_flow.index[-1]) if len(df_flow) > 0 else ""
 
         return {
             "poc": poc_price,
             "vah": vah_price,
             "val": val_price,
             "value_area_span": round(vah_price - val_price, 2),
+            "value_area_pct": va_volume_pct,
             "position": position,
             "position_label": position_label,
-            "total_volume": int(total_vol),
+            "total_volume": int(round(total_vol)),
+            "profile_timeframe": tf_label,
+            "session_start": start_time_str,
+            "session_end": end_time_str,
             "bins": bins_data,
         }
 
@@ -279,19 +397,21 @@ class OrderFlowAnalyzer:
 
         if current_p > upper_2s:
             pos = "ABOVE_UPPER_2SIGMA"
-            pos_label = f"Overbought (+2σ at ₹{upper_2s:,.0f}) — Mean Reversion Risk"
+            pos_label = f"Extended Above VWAP (+2σ at ₹{upper_2s:,.0f}) — Volatility Extension"
         elif current_p > upper_1s:
             pos = "ABOVE_UPPER_1SIGMA"
-            pos_label = f"Bullish Expansion (+1σ at ₹{upper_1s:,.0f}) — Buyers in Control"
+            pos_label = f"Upper Deviation Band (+1σ at ₹{upper_1s:,.0f}) — Bullish Extension"
         elif current_p < lower_2s:
             pos = "BELOW_LOWER_2SIGMA"
-            pos_label = f"Oversold (-2σ at ₹{lower_2s:,.0f}) — Short Exhaustion Risk"
+            pos_label = f"Extended Below VWAP (-2σ at ₹{lower_2s:,.0f}) — Volatility Extension"
         elif current_p < lower_1s:
             pos = "BELOW_LOWER_1SIGMA"
-            pos_label = f"Bearish Expansion (-1σ at ₹{lower_1s:,.0f}) — Sellers in Control"
+            pos_label = f"Lower Deviation Band (-1σ at ₹{lower_1s:,.0f}) — Bearish Extension"
         else:
             pos = "AT_VWAP"
             pos_label = f"At Session VWAP (₹{vwap_val:,.0f}) — Central Value Equilibrium"
+
+        update_time_str = str(df.index[-1]) if len(df) > 0 else ""
 
         return {
             "vwap": vwap_val,
@@ -302,6 +422,7 @@ class OrderFlowAnalyzer:
             "position": pos,
             "position_label": pos_label,
             "deviation_pts": dev_pts,
+            "timestamp": update_time_str,
         }
 
     @classmethod
@@ -457,15 +578,29 @@ class OrderFlowAnalyzer:
 
         summary = (
             f"{state.replace('_', ' ')}: Buyers {buyer_pct:.1f}% vs Sellers {seller_pct:.1f}% (Aggression: {agg_ratio:.2f}x). "
-            f"Session CVD: {session_cvd:+d} | Bar Delta: {candle_delta:+d} contracts. "
+            f"Session Est. Delta: {session_cvd:+d} | Bar Delta: {candle_delta:+d} (Spot-Derived). "
             f"POC: ₹{volume_profile['poc']:,.0f} | VAH: ₹{volume_profile['vah']:,.0f} | VAL: ₹{volume_profile['val']:,.0f}. "
             f"Divergence: {divergence}."
         )
 
+        # Mean Reversion Evaluation
+        mean_rev_status, mean_rev_desc = cls.evaluate_mean_reversion(
+            current_p=float(df_flow["Close"].iloc[-1]),
+            vwap_val=vwap_bands["vwap"],
+            upper_2s=vwap_bands["upper_2sigma"],
+            lower_2s=vwap_bands["lower_2sigma"],
+            df_flow=df_flow,
+            divergence=divergence,
+        )
+        vwap_bands["mean_reversion_status"] = mean_rev_status
+        vwap_bands["mean_reversion_desc"] = mean_rev_desc
+
+        timestamp_str = str(df_flow.index[-1]) if len(df_flow) > 0 else ""
+
         return {
             "is_cvd_available": True,
             "status": "AVAILABLE",
-            "delta_type": "ESTIMATED_DELTA",
+            "delta_type": "SPOT_DERIVED_ESTIMATED_DELTA",
             "instrument_type": "INDEX_VOLUME_DELTA",
             "order_flow_state": state,
             "pressure_state": pressure_state,
@@ -474,11 +609,14 @@ class OrderFlowAnalyzer:
             "timeframe_cvd": timeframe_cvd,
             "candle_delta": candle_delta,
             "cumulative_volume_delta": session_cvd,
-            "cvd_display": f"{session_cvd:+,d} contracts (EST.)",
+            "cvd_display": f"{session_cvd:+,d} est. delta (Spot-Derived)",
+            "cvd_direction": "UPWARD" if cvd_change > 0 else ("DOWNWARD" if cvd_change < 0 else "FLAT"),
+            "cvd_trend": "ACCUMULATION" if session_cvd > 0 else ("DISTRIBUTION" if session_cvd < 0 else "NEUTRAL"),
             "buyer_percentage": round(buyer_pct, 1),
             "seller_percentage": round(seller_pct, 1),
-            "total_buy_volume": int(total_buy),
-            "total_sell_volume": int(total_sell),
+            "total_buy_volume": int(round(total_buy)),
+            "total_sell_volume": int(round(total_sell)),
+            "total_volume": int(round(total_vol)),
             "aggression_ratio": agg_ratio,
             "aggression_state": agg_state,
             "volume_ratio": vol_ratio,
@@ -486,5 +624,6 @@ class OrderFlowAnalyzer:
             "volume_profile": volume_profile,
             "vwap_bands": vwap_bands,
             "summary": summary,
+            "timestamp": timestamp_str,
             "df_with_cvd": df_flow,
         }

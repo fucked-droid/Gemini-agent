@@ -32,9 +32,15 @@ logging.basicConfig(
 )
 logger = logging.getLogger("FeedRelay")
 
-DEFAULT_RAILWAY_URL = os.getenv(
-    "RAILWAY_URL", "https://gemini-agent-production-4247f579.up.railway.app"
-).rstrip("/")
+# Dual Targets: Support broadcasting simultaneously to Railway and Render
+PRIMARY_TARGETS = [
+    url.strip().rstrip("/")
+    for url in os.getenv(
+        "RELAY_TARGETS",
+        "https://gemini-agent-production-4247f579.up.railway.app,https://gemini-agent-7neu.onrender.com",
+    ).split(",")
+    if url.strip()
+]
 
 # Cached state for options relay
 _last_options_fetch_time = 0.0
@@ -62,16 +68,17 @@ def fetch_options_data(quotes: dict) -> tuple:
             chain = NSEOptionChainFeed.fetch_live_chain(sym)
             if chain:
                 chains[sym] = chain
-                opt_intel = OptionsAnalytics.get_options_intelligence(sym, spot_price=spot, allow_sample=True)
-                analytics[sym] = {
-                    "options_intelligence": opt_intel,
-                    "market_intelligence": {
-                        "options_sentiment": opt_intel.get("sentiment", "Unavailable"),
-                        "options_details": opt_intel.get("details", ""),
-                        "options_pcr": opt_intel.get("pcr_oi"),
+                opt_intel = OptionsAnalytics.get_options_intelligence(sym, spot_price=spot, allow_sample=False)
+                if opt_intel and opt_intel.get("status") not in ("UNAVAILABLE", None):
+                    analytics[sym] = {
+                        "options_intelligence": opt_intel,
+                        "market_intelligence": {
+                            "options_sentiment": opt_intel.get("sentiment", "Unavailable"),
+                            "options_details": opt_intel.get("details", ""),
+                            "options_pcr": opt_intel.get("pcr_oi"),
+                        }
                     }
-                }
-                logger.info(f"Updated live {sym} options: PCR {opt_intel.get('pcr_oi')} | Max Pain {opt_intel.get('max_pain')} | Sentiment: {opt_intel.get('sentiment')}")
+                    logger.info(f"Updated live {sym} options: PCR {opt_intel.get('pcr_oi')} | Max Pain {opt_intel.get('max_pain')} | Sentiment: {opt_intel.get('sentiment')}")
         except Exception as e:
             logger.warning(f"Error resolving options for {sym}: {e}")
 
@@ -93,8 +100,9 @@ def fetch_direct_ticks() -> dict:
         except Exception as qe:
             logger.debug(f"Quote fetch error for {sym}: {qe}")
 
+    # Optional crypto fetch if needed
     try:
-        # Only Indian market quotes forwarded
+        pass
     except Exception as ce:
         logger.debug(f"Crypto fetch error: {ce}")
 
@@ -118,14 +126,20 @@ def fetch_direct_ticks() -> dict:
 def push_to_cloud(target_url: str, payload: dict) -> bool:
     """Pushes market data packet to Railway endpoint."""
     sync_url = f"{target_url}/api/feed/sync"
+    api_key = os.getenv("FEED_SYNC_API_KEY", "").strip()
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "LiveFeedRelay/1.0",
+    }
+    if api_key:
+        headers["X-API-Key"] = api_key
+    else:
+        logger.warning("FEED_SYNC_API_KEY is not set; authenticated /api/feed/sync requests may be rejected.")
     data_bytes = json.dumps(payload, default=str).encode("utf-8")
     req = urllib.request.Request(
         sync_url,
         data=data_bytes,
-        headers={
-            "Content-Type": "application/json",
-            "User-Agent": "LiveFeedRelay/1.0",
-        },
+        headers=headers,
         method="POST",
     )
     start_t = time.time()
@@ -159,26 +173,25 @@ def push_to_cloud(target_url: str, payload: dict) -> bool:
         logger.error(f"Sync error: {e}")
         return False
 
-def run_relay(target_url: str, interval: float = 3.0, once: bool = False):
-    """Main relay loop."""
+def run_relay(targets: list, interval: float = 3.0, once: bool = False):
+    """Main relay loop pushing to single or multiple targets."""
+    if isinstance(targets, str):
+        targets = [t.strip() for t in targets.split(",") if t.strip()]
+
     print("=" * 70)
-    print("LIVE MARKET FEED & OPTION DATA RELAY -> RAILWAY PRODUCTION")
-    print(f"Target URL : {target_url}")
+    print("LIVE MARKET FEED & OPTION DATA RELAY -> CLOUD (RAILWAY & RENDER)")
+    print(f"Target URLs: {', '.join(targets)}")
     print(f"Sync Rate  : Every {interval}s")
     print("Press CTRL+C to stop.")
     print("=" * 70)
 
-    consecutive_failures = 0
     while True:
         try:
             payload = fetch_direct_ticks()
 
             if payload and payload.get("quotes"):
-                success = push_to_cloud(target_url, payload)
-                if success:
-                    consecutive_failures = 0
-                else:
-                    consecutive_failures += 1
+                for target_url in targets:
+                    push_to_cloud(target_url, payload)
             else:
                 logger.warning("No quotes available to sync.")
 
@@ -194,11 +207,11 @@ def run_relay(target_url: str, interval: float = 3.0, once: bool = False):
         time.sleep(interval)
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Live Feed & Options Relay to Railway")
+    parser = argparse.ArgumentParser(description="Live Feed & Options Relay to Railway and Render")
     parser.add_argument(
         "--target",
-        default=DEFAULT_RAILWAY_URL,
-        help="Target cloud website URL",
+        default=",".join(PRIMARY_TARGETS),
+        help="Target cloud website URL(s), comma-separated",
     )
     parser.add_argument(
         "--interval",

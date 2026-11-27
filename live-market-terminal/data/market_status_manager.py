@@ -28,27 +28,28 @@ from typing import Dict, Any, Optional, Set
 
 from config import SESSION_TIMINGS, get_ist_now, IST_TZ
 
-# Known NSE Trading Holidays (YYYY-MM-DD)
+# Known NSE Trading Holidays (YYYY-MM-DD) — Official 2026 NSE Capital Market / F&O Schedule
 NSE_HOLIDAYS_2026: Set[str] = {
+    "2026-01-15",  # Municipal Corporation Election / Makar Sankranti
     "2026-01-26",  # Republic Day
-    "2026-02-17",  # Mahashivratri
     "2026-03-03",  # Holi
-    "2026-03-20",  # Id-Ul-Fitr (Ramzan Id)
+    "2026-03-26",  # Shri Ram Navami
+    "2026-03-31",  # Shri Mahavir Jayanti
     "2026-04-03",  # Good Friday
     "2026-04-14",  # Dr. B.R. Ambedkar Jayanti
-    "2026-04-21",  # Mahavir Jayanti
     "2026-05-01",  # Maharashtra Day
-    "2026-05-27",  # Bakri Id
+    "2026-05-28",  # Bakri Id (Id-Ul-Zuha)
     "2026-06-26",  # Muharram
-    "2026-08-15",  # Independence Day
     "2026-09-14",  # Ganesh Chaturthi
     "2026-10-02",  # Mahatma Gandhi Jayanti
     "2026-10-20",  # Dussehra
-    "2026-11-08",  # Diwali Laxmi Pujan (Muhurat session only)
     "2026-11-10",  # Diwali Balipratipada
-    "2026-11-24",  # Gurunanak Jayanti
+    "2026-11-24",  # Prakash Gurpurab Sri Guru Nanak Dev Ji
     "2026-12-25",  # Christmas
 }
+
+MUHURAT_SESSION_2026_DATE = "2026-11-08"
+MUHURAT_SESSION_WINDOW = ((14, 20), (15, 30))
 
 
 class OperatingState(str, Enum):
@@ -206,10 +207,28 @@ class MarketStatusManager:
                 "message": "Continuous 24/7 global market stream active.",
             }
 
-        now_ist = datetime.datetime.now(IST_TZ)
+        now_ist = get_ist_now()
         cur_date = now_ist.date()
         cur_time = (now_ist.hour, now_ist.minute)
         weekday = cur_date.weekday()
+        date_str = cur_date.strftime("%Y-%m-%d")
+
+        # Special handling for 2026-11-08 Sunday Diwali Muhurat session (14:20 - 15:30 IST)
+        if date_str == MUHURAT_SESSION_2026_DATE:
+            muhurat_start, muhurat_end = MUHURAT_SESSION_WINDOW
+            if muhurat_start <= cur_time < muhurat_end:
+                return {
+                    "phase": "MUHURAT_SESSION",
+                    "is_open": True,
+                    "status_text": "DIWALI MUHURAT SESSION (14:20 - 15:30 IST)",
+                    "message": "Special Diwali Muhurat trading session active (14:20 - 15:30 IST).",
+                }
+            return {
+                "phase": "EXCHANGE_HOLIDAY",
+                "is_open": False,
+                "status_text": "MARKET CLOSED (Diwali Muhurat Outside 14:20-15:30 IST)",
+                "message": "Diwali Laxmi Pujan Sunday: market is closed outside the 14:20 - 15:30 IST Muhurat session.",
+            }
 
         if weekday == 5:
             return {
@@ -226,7 +245,6 @@ class MarketStatusManager:
                 "message": "Market closed for the weekend. Regular trading resumes Monday at 09:15 AM IST.",
             }
 
-        date_str = cur_date.strftime("%Y-%m-%d")
         if date_str in NSE_HOLIDAYS_2026:
             return {
                 "phase": "EXCHANGE_HOLIDAY",
@@ -291,6 +309,25 @@ class MarketStatusManager:
         if sym in ("BTC", "BITCOIN", "BTCUSD"):
             return OperatingState.MARKET_OPEN
         return OperatingState.MARKET_OPEN if self.is_session_active(sym) else OperatingState.MARKET_CLOSED
+
+    @staticmethod
+    def resolve_data_source_label(
+        provider_name: str,
+        is_open: bool,
+        is_synthetic: bool = False,
+        has_valid_data: bool = True,
+    ) -> str:
+        """Returns canonical UI/API data-source integrity label."""
+        if not has_valid_data:
+            return "DATA UNAVAILABLE"
+        if is_synthetic:
+            return "DEMO — SYNTHETIC"
+        prov = (provider_name or "").upper()
+        if "ANGEL" in prov:
+            return "LIVE — ANGEL ONE" if is_open else "HISTORICAL — ANGEL ONE"
+        if "DHAN" in prov:
+            return "LIVE — DHANHQ" if is_open else "HISTORICAL — DHANHQ"
+        return f"LIVE — {provider_name}" if is_open else f"HISTORICAL — {provider_name}"
 
     def get_status(self, symbol: str = "NIFTY") -> Dict[str, Any]:
         """
@@ -443,6 +480,19 @@ class MarketStatusManager:
             details = "Market open, but streaming feed is disconnected."
 
         sess = self.get_session_details(sym)
+        prov_name = self.provider_name if sym != "BTC" else "Kraken Public Feed"
+        has_valid = (data_mode != DataMode.UNAVAILABLE)
+        market_status_label = (
+            "DATA UNAVAILABLE"
+            if not has_valid
+            else ("MARKET OPEN" if operating_state == OperatingState.MARKET_OPEN else "MARKET CLOSED")
+        )
+        data_source_label = self.resolve_data_source_label(
+            prov_name,
+            is_open=(operating_state == OperatingState.MARKET_OPEN and status == MarketDataStatus.LIVE),
+            is_synthetic=False,
+            has_valid_data=has_valid,
+        )
         data_source_str = (self.provider_name if (session_active and self.provider_connected) 
                            else f"Historical Parquet Master ({session_date})")
         next_session_date = self.get_next_trading_session_date().strftime("%Y-%m-%d") if sym != "BTC" else now_dt.strftime("%Y-%m-%d")
@@ -450,14 +500,16 @@ class MarketStatusManager:
         return {
             "symbol": sym,
             "status": status.value,
+            "market_status_label": market_status_label,
             "data_mode": data_mode.value,
             "operating_state": operating_state.value,
             "freshness_status": freshness.value,
             "validity_status": validity.value,
             "details": details,
-            "provider_name": self.provider_name if sym != "BTC" else "Kraken Public Feed",
-            "provider_connected": (self.provider_connected or last_tick > 0),
+            "provider_name": prov_name,
+            "provider_connected": bool(self.provider_connected),
             "data_source": data_source_str,
+            "data_source_label": data_source_label,
             "websocket_connected": self.websocket_connected,
             "websocket_state": self.websocket_state,
             "subscription_active": self.subscription_status.get(sym, False),
@@ -504,7 +556,9 @@ class MarketStatusManager:
 
         envelope = {
             "instrument": instrument.upper(),
-            "data_source": data_source or stat.get("data_source", stat.get("provider_name", "DhanHQ Official v2 API")),
+            "data_source": data_source or stat.get("data_source", stat.get("provider_name", "Angel One SmartAPI")),
+            "data_source_label": stat.get("data_source_label", "HISTORICAL — ANGEL ONE"),
+            "market_status_label": stat.get("market_status_label", "MARKET CLOSED"),
             "timestamp": now_dt.strftime("%Y-%m-%d %H:%M:%S IST"),
             "last_updated_timestamp": now_dt.strftime("%Y-%m-%d %H:%M:%S IST"),
             "session_phase": stat.get("session_phase", "CLOSED"),

@@ -205,6 +205,7 @@ class TechnicalIndicators:
         res = df.copy()
         res["EMA10"] = cls.compute_ema(res["Close"], 10)
         res["EMA20"] = cls.compute_ema(res["Close"], 20)
+        res["EMA50"] = cls.compute_ema(res["Close"], 50)
         res["VWAP"] = cls.compute_vwap(res)
         res["RSI"] = cls.compute_rsi(res["Close"], 14)
 
@@ -227,6 +228,7 @@ class TechnicalIndicators:
             "close": float(latest["Close"]),
             "ema10": float(latest["EMA10"]) if not np.isnan(latest["EMA10"]) else latest["Close"],
             "ema20": float(latest["EMA20"]) if not np.isnan(latest["EMA20"]) else latest["Close"],
+            "ema50": float(latest["EMA50"]) if not np.isnan(latest["EMA50"]) else latest["Close"],
             "vwap": float(latest["VWAP"]) if not np.isnan(latest["VWAP"]) else latest["Close"],
             "rsi": float(latest["RSI"]) if not np.isnan(latest["RSI"]) else 50.0,
             "macd": float(latest["MACD"]) if not np.isnan(latest["MACD"]) else 0.0,

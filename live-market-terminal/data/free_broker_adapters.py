@@ -220,12 +220,36 @@ class AngelOneAdapter(BaseBrokerAdapter):
         return None
 
     def get_historical_candles(self, symbol: str, interval: str = "5m", days: int = 5) -> Optional[pd.DataFrame]:
-        """Returns 5m candles from Angel One SmartAPI."""
+        """
+        Fetches candles directly from Angel One SmartAPI for the requested interval
+        (ONE_HOUR, FIFTEEN_MINUTE, FIVE_MINUTE, etc.), falling back to 5m resampling
+        only if direct higher-timeframe fetch returns empty.
+        """
         sym = symbol.upper()
-        if sym in self.provider.cached_candles:
-            return self.provider.cached_candles[sym]
-        candles_dict = self.provider.fetch_startup_candles(days=days)
-        return candles_dict.get(sym)
+        tf = interval.lower()
+        if tf not in ("1m", "5m", "15m", "30m", "60m", "1h", "1d", "daily"):
+            return None
+
+        if hasattr(self.provider, "get_historical_candles"):
+            df_direct = self.provider.get_historical_candles(sym, interval=tf, days=days)
+            if df_direct is not None and not df_direct.empty:
+                return df_direct
+
+        if tf not in ("5m", "15m", "30m", "60m", "1h"):
+            return None
+
+        df_5m = self.provider.cached_candles.get(sym)
+        if df_5m is None or df_5m.empty:
+            candles_dict = self.provider.fetch_startup_candles(days=days)
+            df_5m = candles_dict.get(sym)
+
+        if df_5m is None or df_5m.empty:
+            return None
+        if tf == "5m":
+            return df_5m
+
+        from .historical_data import HistoricalDataManager
+        return HistoricalDataManager.resample_candles(df_5m, tf)
 
     def get_futures_metrics(self) -> Dict[str, Any]:
         """Returns real-time VWAP, tick-rule CVD, buyer/seller pressure from NIFTY Futures."""

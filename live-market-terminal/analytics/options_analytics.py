@@ -202,7 +202,17 @@ class OptionsAnalytics:
                     details=f"Empty option chain records for {sym}.",
                 )
 
-            current_spot = spot_price if spot_price > 0 else (underlying if underlying > 0 else 25000.0)
+            if spot_price > 0:
+                current_spot = spot_price
+            elif underlying > 0:
+                current_spot = underlying
+            else:
+                return cls._get_unavailable_payload(
+                    symbol=sym,
+                    spot_price=0.0,
+                    status="UNAVAILABLE",
+                    details=f"Valid underlying spot price unavailable for {sym}.",
+                )
 
             # Verification against Actual Exchange Underlying Price
             expected_step = 100 if sym == "BANKNIFTY" else 50
@@ -261,6 +271,8 @@ class OptionsAnalytics:
                 pe_chg = int(pe.get("changeinOpenInterest", 0) or 0)
                 ce_ltp = float(ce.get("lastPrice", 0.0) or 0.0)
                 pe_ltp = float(pe.get("lastPrice", 0.0) or 0.0)
+                ce_pchange = float(ce.get("change", 0.0) or ce.get("pChange", 0.0) or 0.0)
+                pe_pchange = float(pe.get("change", 0.0) or pe.get("pChange", 0.0) or 0.0)
                 ce_iv = float(ce.get("impliedVolatility", 0.0) or 0.0)
                 pe_iv = float(pe.get("impliedVolatility", 0.0) or 0.0)
 
@@ -269,6 +281,30 @@ class OptionsAnalytics:
                     ce_iv = 14.5
                 if pe_iv <= 0:
                     pe_iv = 15.2
+
+                # Classify Price + OI buildup for CE contract
+                if ce_pchange > 0 and ce_chg > 0:
+                    ce_buildup = "LONG_BUILDUP"
+                elif ce_pchange < 0 and ce_chg > 0:
+                    ce_buildup = "SHORT_BUILDUP"  # Call writing
+                elif ce_pchange > 0 and ce_chg < 0:
+                    ce_buildup = "SHORT_COVERING"
+                elif ce_pchange < 0 and ce_chg < 0:
+                    ce_buildup = "LONG_UNWINDING"
+                else:
+                    ce_buildup = "UNCONFIRMED"
+
+                # Classify Price + OI buildup for PE contract
+                if pe_pchange > 0 and pe_chg > 0:
+                    pe_buildup = "LONG_BUILDUP"   # Put buying
+                elif pe_pchange < 0 and pe_chg > 0:
+                    pe_buildup = "SHORT_BUILDUP"  # Put writing
+                elif pe_pchange > 0 and pe_chg < 0:
+                    pe_buildup = "SHORT_COVERING"
+                elif pe_pchange < 0 and pe_chg < 0:
+                    pe_buildup = "LONG_UNWINDING"
+                else:
+                    pe_buildup = "UNCONFIRMED"
 
                 # Compute Greeks for strike
                 avg_iv = (ce_iv + pe_iv) / 200.0  # Decimal IV
@@ -296,6 +332,10 @@ class OptionsAnalytics:
                     "pe_chg": pe_chg,
                     "ce_ltp": ce_ltp,
                     "pe_ltp": pe_ltp,
+                    "ce_pchange": ce_pchange,
+                    "pe_pchange": pe_pchange,
+                    "ce_buildup": ce_buildup,
+                    "pe_buildup": pe_buildup,
                     "ce_iv": round(ce_iv, 2),
                     "pe_iv": round(pe_iv, 2),
                     "ce_delta": greeks["ce_delta"],
@@ -317,24 +357,82 @@ class OptionsAnalytics:
             parsed_strikes.sort(key=lambda x: x["strike"])
 
             # 1. PCR Calculations
-            pcr_oi = round(tot_pe_oi / tot_ce_oi, 2) if tot_ce_oi > 0 else 1.0
-            pcr_vol = round(tot_pe_vol / tot_ce_vol, 2) if tot_ce_vol > 0 else 1.0
+            pcr_oi = round(tot_pe_oi / tot_ce_oi, 2) if tot_ce_oi > 0 else None
+            pcr_vol = round(tot_pe_vol / tot_ce_vol, 2) if tot_ce_vol > 0 else None
 
-            # 2. Writing Intensity & Sentiment
-            call_writing_contracts = max(0, tot_ce_chg)
-            put_writing_contracts = max(0, tot_pe_chg)
-
-            if tot_pe_chg > tot_ce_chg * 1.25 and tot_pe_chg > 0:
-                writing_sentiment = "Aggressive Put Writing (Firm Support Floor)"
-                writing_intensity = f"Bullish Skew (+{tot_pe_chg - tot_ce_chg:,} Net PE Contracts)"
-            elif tot_ce_chg > tot_pe_chg * 1.25 and tot_ce_chg > 0:
-                writing_sentiment = "Aggressive Call Writing (Heavy Overhead Resistance)"
-                writing_intensity = f"Bearish Skew (+{tot_ce_chg - tot_pe_chg:,} Net CE Contracts)"
+            # Transparent sentiment classification methodology based on OI PCR thresholds:
+            # - Extreme Put Domination / High Hedging (> 1.40)
+            # - Moderately Bullish Put Bias (1.15 to 1.40)
+            # - Equilibrium / Rangebound (0.85 to 1.15)
+            # - Moderately Bearish Call Bias (0.65 to 0.85)
+            # - Heavy Call Domination (< 0.65)
+            if pcr_oi is not None:
+                if pcr_oi > 1.40:
+                    pcr_sentiment = "BULLISH_PUT_DOMINANCE"
+                    pcr_desc = f"OI PCR {pcr_oi:.2f} reflects heavy Put Open Interest over Call OI. Market participants holding downside put floors."
+                elif pcr_oi >= 1.15:
+                    pcr_sentiment = "MODERATELY_BULLISH"
+                    pcr_desc = f"OI PCR {pcr_oi:.2f} shows moderate Put dominance over Call OI."
+                elif pcr_oi >= 0.85:
+                    pcr_sentiment = "NEUTRAL_EQUILIBRIUM"
+                    pcr_desc = f"OI PCR {pcr_oi:.2f} indicates balanced Call and Put Open Interest distribution."
+                elif pcr_oi >= 0.65:
+                    pcr_sentiment = "MODERATELY_BEARISH"
+                    pcr_desc = f"OI PCR {pcr_oi:.2f} shows Call Open Interest dominance over Put OI."
+                else:
+                    pcr_sentiment = "BEARISH_CALL_DOMINANCE"
+                    pcr_desc = f"OI PCR {pcr_oi:.2f} reflects heavy Call Open Interest resistance."
             else:
-                writing_sentiment = "Balanced Call/Put Writing (Rangebound Auction)"
-                writing_intensity = "Neutral Delta Skew"
+                pcr_sentiment = "UNAVAILABLE"
+                pcr_desc = "Total Call OI is zero or data missing; OI PCR cannot be calculated."
 
-            # 3. Max Pain Calculation
+            if pcr_vol is not None:
+                vol_pcr_desc = f"Volume PCR {pcr_vol:.2f} indicates intraday trading turnover ratio (Total Put Traded Vol / Total Call Traded Vol)."
+            else:
+                vol_pcr_desc = "Intraday traded volume unavailable."
+
+            # 2. Writing Intensity & Confirmed Strike-Wise Writing Analysis
+            # Confirmed Writing requires: Contract Price DOWN + Contract OI UP (Short Buildup)
+            confirmed_put_writing_strikes = [p for p in parsed_strikes if p["pe_buildup"] == "SHORT_BUILDUP" and p["pe_chg"] > 0]
+            confirmed_call_writing_strikes = [p for p in parsed_strikes if p["ce_buildup"] == "SHORT_BUILDUP" and p["ce_chg"] > 0]
+
+            confirmed_put_buying_strikes = [p for p in parsed_strikes if p["pe_buildup"] == "LONG_BUILDUP" and p["pe_chg"] > 0]
+            confirmed_call_buying_strikes = [p for p in parsed_strikes if p["ce_buildup"] == "LONG_BUILDUP" and p["ce_chg"] > 0]
+
+            # Heaviest writing based on genuine Short Buildup
+            heaviest_confirmed_pe_writing = max(confirmed_put_writing_strikes, key=lambda x: x["pe_chg"]) if confirmed_put_writing_strikes else None
+            heaviest_confirmed_ce_writing = max(confirmed_call_writing_strikes, key=lambda x: x["ce_chg"]) if confirmed_call_writing_strikes else None
+
+            # General Net Additions (regardless of price confirmation)
+            heaviest_pe_add_row = max(parsed_strikes, key=lambda x: x["pe_chg"]) if parsed_strikes else None
+            heaviest_ce_add_row = max(parsed_strikes, key=lambda x: x["ce_chg"]) if parsed_strikes else None
+
+            # Writing Sentiment determination with confirmation status
+            if heaviest_confirmed_pe_writing and (not heaviest_confirmed_ce_writing or heaviest_confirmed_pe_writing["pe_chg"] > heaviest_confirmed_ce_writing["ce_chg"] * 1.2):
+                writing_sentiment = f"Confirmed Put Writing at ₹{heaviest_confirmed_pe_writing['strike']:,.0f}"
+                writing_status = "CONFIRMED"
+                writing_intensity = f"Put Writing (+{heaviest_confirmed_pe_writing['pe_chg']:,} PE OI, Price {heaviest_confirmed_pe_writing['pe_pchange']:+.2f})"
+            elif heaviest_confirmed_ce_writing and (not heaviest_confirmed_pe_writing or heaviest_confirmed_ce_writing["ce_chg"] > heaviest_confirmed_pe_writing["pe_chg"] * 1.2):
+                writing_sentiment = f"Confirmed Call Writing at ₹{heaviest_confirmed_ce_writing['strike']:,.0f}"
+                writing_status = "CONFIRMED"
+                writing_intensity = f"Call Writing (+{heaviest_confirmed_ce_writing['ce_chg']:,} CE OI, Price {heaviest_confirmed_ce_writing['ce_pchange']:+.2f})"
+            elif tot_pe_chg > tot_ce_chg * 1.25 and tot_pe_chg > 0:
+                writing_sentiment = f"Put OI Buildup (Net +{tot_pe_chg:,})"
+                writing_status = "UNCONFIRMED"
+                writing_intensity = f"Unconfirmed Put Addition (+{tot_pe_chg - tot_ce_chg:,} Net PE)"
+            elif tot_ce_chg > tot_pe_chg * 1.25 and tot_ce_chg > 0:
+                writing_sentiment = f"Call OI Buildup (Net +{tot_ce_chg:,})"
+                writing_status = "UNCONFIRMED"
+                writing_intensity = f"Unconfirmed Call Addition (+{tot_ce_chg - tot_pe_chg:,} Net CE)"
+            else:
+                writing_sentiment = "Balanced Call/Put Open Interest Shift"
+                writing_status = "CONFIRMED"
+                writing_intensity = "Equilibrium Net Delta"
+
+            call_writing_contracts = sum(p["ce_chg"] for p in confirmed_call_writing_strikes) if confirmed_call_writing_strikes else max(0, tot_ce_chg)
+            put_writing_contracts = sum(p["pe_chg"] for p in confirmed_put_writing_strikes) if confirmed_put_writing_strikes else max(0, tot_pe_chg)
+
+            # 3. Max Pain Calculation using complete option chain
             all_strike_prices = [p["strike"] for p in parsed_strikes]
             min_loss = float("inf")
             max_pain_strike = all_strike_prices[0] if all_strike_prices else current_spot
@@ -353,29 +451,37 @@ class OptionsAnalytics:
                     max_pain_strike = test_strike
 
             max_pain_dist = round(current_spot - max_pain_strike, 1)
+            # Factual, non-predictive language: Max Pain is a theoretical expiry reference point
             if max_pain_dist > 50:
-                max_pain_bias = f"Spot ₹{current_spot:,.0f} > Max Pain ₹{max_pain_strike:,.0f} (+{max_pain_dist:,.0f} pts): Downside gravitational drag"
+                max_pain_bias = f"Spot ₹{current_spot:,.0f} sits +{max_pain_dist:,.0f} pts above theoretical Max Pain (₹{max_pain_strike:,.0f})"
             elif max_pain_dist < -50:
-                max_pain_bias = f"Spot ₹{current_spot:,.0f} < Max Pain ₹{max_pain_strike:,.0f} ({max_pain_dist:,.0f} pts): Bullish pull toward expiry strike"
+                max_pain_bias = f"Spot ₹{current_spot:,.0f} sits {max_pain_dist:,.0f} pts below theoretical Max Pain (₹{max_pain_strike:,.0f})"
             else:
-                max_pain_bias = f"Spot ₹{current_spot:,.0f} pegged to Max Pain ₹{max_pain_strike:,.0f}: Expiry pinning equilibrium"
+                max_pain_bias = f"Spot ₹{current_spot:,.0f} is aligned with theoretical Max Pain (₹{max_pain_strike:,.0f}) (±50 pts)"
 
-            # 4. Important Option Strikes
-            highest_ce_row = max(parsed_strikes, key=lambda x: x["ce_oi"]) if parsed_strikes else None
-            major_res_strike = highest_ce_row["strike"] if highest_ce_row else round(current_spot + 300)
-            major_res_oi = highest_ce_row["ce_oi"] if highest_ce_row else 0
+            # 4. Highest Total OI vs Highest OI Addition (Separated Metrics)
+            highest_ce_oi_row = max(parsed_strikes, key=lambda x: x["ce_oi"]) if parsed_strikes else None
+            highest_pe_oi_row = max(parsed_strikes, key=lambda x: x["pe_oi"]) if parsed_strikes else None
 
-            highest_pe_row = max(parsed_strikes, key=lambda x: x["pe_oi"]) if parsed_strikes else None
-            major_sup_strike = highest_pe_row["strike"] if highest_pe_row else round(current_spot - 300)
-            major_sup_oi = highest_pe_row["pe_oi"] if highest_pe_row else 0
+            call_wall_strike = highest_ce_oi_row["strike"] if highest_ce_oi_row else round(current_spot + 300)
+            call_wall_oi = highest_ce_oi_row["ce_oi"] if highest_ce_oi_row else 0
+            call_wall_chg = highest_ce_oi_row["ce_chg"] if highest_ce_oi_row else 0
+            call_wall_dist = round(call_wall_strike - current_spot, 1)
 
-            heaviest_ce_writing_row = max(parsed_strikes, key=lambda x: x["ce_chg"]) if parsed_strikes else None
-            heaviest_call_strike = heaviest_ce_writing_row["strike"] if heaviest_ce_writing_row else major_res_strike
-            heaviest_call_chg = heaviest_ce_writing_row["ce_chg"] if heaviest_ce_writing_row else 0
+            put_floor_strike = highest_pe_oi_row["strike"] if highest_pe_oi_row else round(current_spot - 300)
+            put_floor_oi = highest_pe_oi_row["pe_oi"] if highest_pe_oi_row else 0
+            put_floor_chg = highest_pe_oi_row["pe_chg"] if highest_pe_oi_row else 0
+            put_floor_dist = round(put_floor_strike - current_spot, 1)
 
-            heaviest_pe_writing_row = max(parsed_strikes, key=lambda x: x["pe_chg"]) if parsed_strikes else None
-            heaviest_put_strike = heaviest_pe_writing_row["strike"] if heaviest_pe_writing_row else major_sup_strike
-            heaviest_put_chg = heaviest_pe_writing_row["pe_chg"] if heaviest_pe_writing_row else 0
+            heaviest_ce_add_strike = heaviest_ce_add_row["strike"] if heaviest_ce_add_row else call_wall_strike
+            heaviest_ce_add_oi = heaviest_ce_add_row["ce_oi"] if heaviest_ce_add_row else 0
+            heaviest_ce_add_chg = heaviest_ce_add_row["ce_chg"] if heaviest_ce_add_row else 0
+            heaviest_ce_add_dist = round(heaviest_ce_add_strike - current_spot, 1)
+
+            heaviest_pe_add_strike = heaviest_pe_add_row["strike"] if heaviest_pe_add_row else put_floor_strike
+            heaviest_pe_add_oi = heaviest_pe_add_row["pe_oi"] if heaviest_pe_add_row else 0
+            heaviest_pe_add_chg = heaviest_pe_add_row["pe_chg"] if heaviest_pe_add_row else 0
+            heaviest_pe_add_dist = round(heaviest_pe_add_strike - current_spot, 1)
 
             # 5. Strike Radar Table (5-7 strikes centered around ATM)
             atm_strike = min(all_strike_prices, key=lambda s: abs(s - current_spot)) if all_strike_prices else current_spot
@@ -429,14 +535,20 @@ class OptionsAnalytics:
                 p_oi = item["pe_oi"]
                 c_chg = item["ce_chg"]
                 p_chg = item["pe_chg"]
-                stk_pcr = round(p_oi / c_oi, 2) if c_oi > 0 else 1.0
-
-                if p_chg > c_chg and p_oi >= c_oi:
-                    bias = "BULLISH_SUPPORT"
-                elif c_chg > p_chg and c_oi >= p_oi:
-                    bias = "BEARISH_CEILING"
-                else:
-                    bias = "CONTESTED_ZONE"
+                stk_pcr = round(p_oi / c_oi, 2) if c_oi > 0 else (None if p_oi == 0 else 99.99)
+                
+                pos_label, pos_class = cls._evaluate_strike_positioning(
+                    stk=stk,
+                    spot=current_spot,
+                    c_oi=c_oi,
+                    p_oi=p_oi,
+                    c_chg=c_chg,
+                    p_chg=p_chg,
+                    ce_buildup=item.get("ce_buildup", "UNCONFIRMED"),
+                    pe_buildup=item.get("pe_buildup", "UNCONFIRMED"),
+                    call_wall_strike=call_wall_strike,
+                    put_floor_strike=put_floor_strike,
+                )
 
                 key_strikes.append({
                     "strike": stk,
@@ -451,50 +563,68 @@ class OptionsAnalytics:
                     "gamma": item["gamma"],
                     "theta": item["ce_theta"],
                     "pcr": stk_pcr,
-                    "bias": bias,
+                    "bias": pos_label,
+                    "positioning": pos_label,
+                    "positioning_class": pos_class,
+                    "ce_buildup": item.get("ce_buildup", "UNCONFIRMED"),
+                    "pe_buildup": item.get("pe_buildup", "UNCONFIRMED"),
                     "is_atm": (stk == atm_strike),
                     "is_max_pain": (stk == max_pain_strike),
+                    "is_highest_ce_oi": (stk == call_wall_strike and c_oi > 0),
+                    "is_highest_pe_oi": (stk == put_floor_strike and p_oi > 0),
+                    "is_highest_ce_add": (stk == heaviest_ce_add_strike and c_chg > 0),
+                    "is_highest_pe_add": (stk == heaviest_pe_add_strike and p_chg > 0),
                 })
 
             # Overall Sentiment Score & Verification
             # Require both PCR and genuine Net OI addition before claiming heavy writing support
             score = 0
-            if pcr_oi >= 1.20:
-                score += 1
-            elif pcr_oi <= 0.80:
-                score -= 1
+            if pcr_oi is not None:
+                if pcr_oi >= 1.20:
+                    score += 1
+                elif pcr_oi <= 0.80:
+                    score -= 1
 
             if tot_pe_chg > 0 and tot_pe_chg > tot_ce_chg:
                 score += 1
             elif tot_ce_chg > 0 and tot_ce_chg > tot_pe_chg:
                 score -= 1
 
+            pcr_str = f"{pcr_oi:.2f}" if pcr_oi is not None else "N/A"
             if score >= 2 and tot_pe_chg > 0:
                 sentiment = "Positive"
                 color_class = "text-green"
-                details = f"Bullish PCR ({pcr_oi:.2f}) with net Put additions (+{tot_pe_chg:,} PE OI chg)."
+                details = f"Bullish PCR ({pcr_str}) with net Put additions (+{tot_pe_chg:,} PE OI chg)."
             elif score <= -2 and tot_ce_chg > 0:
                 sentiment = "Negative"
                 color_class = "text-red"
-                details = f"Bearish PCR ({pcr_oi:.2f}) with net Call additions (+{tot_ce_chg:,} CE OI chg)."
-            elif pcr_oi >= 1.15 and tot_pe_chg > 0:
+                details = f"Bearish PCR ({pcr_str}) with net Call additions (+{tot_ce_chg:,} CE OI chg)."
+            elif pcr_oi is not None and pcr_oi >= 1.15 and tot_pe_chg > 0:
                 sentiment = "Positive"
                 color_class = "text-green"
-                details = f"Bullish PCR ({pcr_oi:.2f}) with moderate Put support (+{tot_pe_chg:,} PE OI chg)."
-            elif pcr_oi <= 0.85 and tot_ce_chg > 0:
+                details = f"Bullish PCR ({pcr_str}) with moderate Put support (+{tot_pe_chg:,} PE OI chg)."
+            elif pcr_oi is not None and pcr_oi <= 0.85 and tot_ce_chg > 0:
                 sentiment = "Negative"
                 color_class = "text-red"
-                details = f"Bearish PCR ({pcr_oi:.2f}) with Call resistance (+{tot_ce_chg:,} CE OI chg)."
+                details = f"Bearish PCR ({pcr_str}) with Call resistance (+{tot_ce_chg:,} CE OI chg)."
             else:
                 sentiment = "Neutral"
                 color_class = "text-yellow"
-                details = f"Balanced PCR ({pcr_oi:.2f}) with Open Interest equilibrium."
+                details = f"Balanced PCR ({pcr_str}) with Open Interest equilibrium."
 
-            data_mode = "LIVE" if is_provider_live else "HISTORICAL_SAMPLE"
+            if is_provider_live:
+                data_mode = "LIVE"
+                payload_status = "CALCULATED"
+            elif source_type == "SAMPLE_FILE":
+                data_mode = "SIMULATED"
+                payload_status = "SIMULATED"
+            else:
+                data_mode = "HISTORICAL"
+                payload_status = "HISTORICAL"
 
             return {
                 "sentiment": sentiment,
-                "status": "CALCULATED" if is_provider_live else "OFFLINE_SAMPLE",
+                "status": payload_status,
                 "data_mode": data_mode,
                 "data_source": data_source_label,
                 "verification_status": verification_status,
@@ -510,26 +640,50 @@ class OptionsAnalytics:
                 "expiry": active_expiry,
                 "pcr_oi": pcr_oi,
                 "pcr_volume": pcr_vol,
+                "pcr_sentiment": pcr_sentiment,
+                "pcr_description": pcr_desc,
+                "volume_pcr_description": vol_pcr_desc,
                 "net_ce_oi_change": tot_ce_chg,
                 "net_pe_oi_change": tot_pe_chg,
+                "net_oi_change": tot_pe_chg - tot_ce_chg,
                 "call_writing_contracts": call_writing_contracts,
                 "put_writing_contracts": put_writing_contracts,
                 "writing_sentiment": writing_sentiment,
+                "writing_status": writing_status,
                 "writing_intensity": writing_intensity,
                 "max_pain": max_pain_strike,
                 "max_pain_distance": max_pain_dist,
                 "max_pain_bias": max_pain_bias,
-                "major_resistance_strike": major_res_strike,
-                "major_resistance_oi": major_res_oi,
-                "major_support_strike": major_sup_strike,
-                "major_support_oi": major_sup_oi,
-                "heaviest_call_writing_strike": heaviest_call_strike,
-                "heaviest_call_writing_chg": heaviest_call_chg,
-                "heaviest_put_writing_strike": heaviest_put_strike,
-                "heaviest_put_writing_chg": heaviest_put_chg,
+                # Separated Potential Resistance & Support Zones (Highest Existing OI)
+                "call_wall_strike": call_wall_strike,
+                "call_wall_oi": call_wall_oi,
+                "call_wall_chg": call_wall_chg,
+                "call_wall_distance": call_wall_dist,
+                "major_resistance_strike": call_wall_strike,
+                "major_resistance_oi": call_wall_oi,
+                "put_floor_strike": put_floor_strike,
+                "put_floor_oi": put_floor_oi,
+                "put_floor_chg": put_floor_chg,
+                "put_floor_distance": put_floor_dist,
+                "major_support_strike": put_floor_strike,
+                "major_support_oi": put_floor_oi,
+                # Separated Highest OI Additions
+                "heaviest_call_addition_strike": heaviest_ce_add_strike,
+                "heaviest_call_addition_oi": heaviest_ce_add_oi,
+                "heaviest_call_addition_chg": heaviest_ce_add_chg,
+                "heaviest_call_addition_dist": heaviest_ce_add_dist,
+                "heaviest_call_writing_strike": heaviest_ce_add_strike,
+                "heaviest_call_writing_chg": heaviest_ce_add_chg,
+                "heaviest_put_addition_strike": heaviest_pe_add_strike,
+                "heaviest_put_addition_oi": heaviest_pe_add_oi,
+                "heaviest_put_addition_chg": heaviest_pe_add_chg,
+                "heaviest_put_addition_dist": heaviest_pe_add_dist,
+                "heaviest_put_writing_strike": heaviest_pe_add_strike,
+                "heaviest_put_writing_chg": heaviest_pe_add_chg,
                 "atm_iv": atm_iv_avg,
                 "iv_skew": iv_skew,
                 "iv_sentiment": iv_sentiment,
+                "atm_strike": atm_strike,
                 "atm_greeks": atm_greeks,
                 "key_strikes": key_strikes,
                 "score": score,
@@ -546,6 +700,425 @@ class OptionsAnalytics:
                 status="COMPUTATION_ERROR",
                 details=f"Options calculation error: {e}",
             )
+
+    @classmethod
+    def _evaluate_strike_positioning(
+        cls,
+        stk: float,
+        spot: float,
+        c_oi: int,
+        p_oi: int,
+        c_chg: int,
+        p_chg: int,
+        ce_buildup: str,
+        pe_buildup: str,
+        call_wall_strike: float,
+        put_floor_strike: float,
+    ) -> Tuple[str, str]:
+        """
+        Multifactor Institutional Strike Positioning Evaluation.
+        Does NOT rely solely on OI additions.
+        Evaluates:
+        - Total Call vs Put OI concentration (Macro boundaries)
+        - Call vs Put OI delta changes (Intraday accumulation)
+        - Contract price + OI 4-quadrant buildup (Long Buildup vs Short Buildup/Writing)
+        - Strike relative distance from underlying Spot
+        
+        Returns: (positioning_label, positioning_css_class)
+        Labels:
+        - 'Potential Support'
+        - 'Potential Resistance'
+        - 'Mixed Positioning'
+        - 'Unconfirmed'
+        """
+        # Case 1: Unconfirmed / Zero data
+        if c_oi == 0 and p_oi == 0:
+            return "Unconfirmed", "text-muted"
+
+        # Check for confirmed writing or buying
+        pe_writing = (pe_buildup == "SHORT_BUILDUP" and p_chg > 0)
+        ce_writing = (ce_buildup == "SHORT_BUILDUP" and c_chg > 0)
+        pe_buying = (pe_buildup == "LONG_BUILDUP" and p_chg > 0)
+        ce_buying = (ce_buildup == "LONG_BUILDUP" and c_chg > 0)
+
+        # Distance from spot
+        is_below_spot = (stk <= spot)
+        is_above_spot = (stk >= spot)
+
+        # Potential Support criteria:
+        # Heavier Put OI and Put additions, especially below spot or at put floor, with Put writing confirmation or net Put accumulation
+        if (p_oi > c_oi * 1.15 or stk == put_floor_strike) and (p_chg > c_chg or pe_writing) and is_below_spot:
+            if pe_writing or p_chg > 0:
+                return "Potential Support", "text-green"
+            return "Potential Support", "text-green"
+        elif pe_writing and p_chg > c_chg and not ce_writing:
+            return "Potential Support", "text-green"
+
+        # Potential Resistance criteria:
+        # Heavier Call OI and Call additions, especially above spot or at call wall, with Call writing confirmation or net Call accumulation
+        if (c_oi > p_oi * 1.15 or stk == call_wall_strike) and (c_chg > p_chg or ce_writing) and is_above_spot:
+            if ce_writing or c_chg > 0:
+                return "Potential Resistance", "text-red"
+            return "Potential Resistance", "text-red"
+        elif ce_writing and c_chg > p_chg and not pe_writing:
+            return "Potential Resistance", "text-red"
+
+        # Mixed Positioning criteria:
+        # Both Call and Put have heavy OI or opposing flows (e.g. at ATM or contested strike)
+        if (c_oi > 0 and p_oi > 0 and (0.75 <= (p_oi / c_oi) <= 1.35)) or (c_chg > 0 and p_chg > 0 and abs(c_chg - p_chg) < max(c_chg, p_chg) * 0.4):
+            return "Mixed Positioning", "text-yellow"
+
+        # If data is sparse or buildup is unconfirmed
+        if ce_buildup == "UNCONFIRMED" and pe_buildup == "UNCONFIRMED" and c_chg == 0 and p_chg == 0:
+            return "Unconfirmed", "text-muted"
+
+        return "Mixed Positioning", "text-yellow"
+
+    @classmethod
+    def _classify_price_oi_buildup(cls, price_change: float, oi_change: int) -> str:
+        """
+        4-Quadrant Price + OI interpretation using option contract premium movement:
+        1. Price UP + OI UP = Long Buildup (Buyer accumulation)
+        2. Price DOWN + OI UP = Short Buildup (Seller / Writer accumulation)
+        3. Price UP + OI DOWN = Short Covering (Sellers closing positions)
+        4. Price DOWN + OI DOWN = Long Unwinding (Buyers closing positions)
+        """
+        if price_change > 0 and oi_change > 0:
+            return "LONG_BUILDUP"
+        elif price_change < 0 and oi_change > 0:
+            return "SHORT_BUILDUP"
+        elif price_change > 0 and oi_change < 0:
+            return "SHORT_COVERING"
+        elif price_change < 0 and oi_change < 0:
+            return "LONG_UNWINDING"
+        else:
+            return "UNCONFIRMED"
+
+    @classmethod
+    def _classify_pcr_sentiment(cls, pcr: Optional[float]) -> str:
+        """
+        Transparent sentiment classification based on Put-Call Ratio:
+        - PCR >= 1.20: BULLISH (Heavier Put writing / Floor support)
+        - PCR <= 0.80: BEARISH (Heavier Call writing / Ceiling resistance)
+        - 0.80 < PCR < 1.20: NEUTRAL (Balanced derivatives positioning)
+        - None / Zero: UNAVAILABLE
+        """
+        if pcr is None:
+            return "UNAVAILABLE"
+        if pcr >= 1.20:
+            return "BULLISH"
+        elif pcr <= 0.80:
+            return "BEARISH"
+        else:
+            return "NEUTRAL"
+
+    @classmethod
+    def get_options_intelligence_from_data(
+        cls,
+        raw_data: Dict[str, Any],
+        spot_price: float = 0.0,
+        symbol: str = "NIFTY",
+    ) -> Dict[str, Any]:
+        """
+        Directly evaluates institutional options market intelligence from provided raw option chain data.
+        Bypasses file/feed loading and executes the exact same mathematical engine.
+        """
+        sym = symbol.upper()
+        records = raw_data.get("records", {})
+        data_timestamp_str = records.get("timestamp", "")
+        underlying = float(records.get("underlyingValue", 0.0) or 0.0)
+        is_provider_live = True
+        rows = records.get("data", [])
+        if not rows:
+            return cls._get_unavailable_payload(
+                symbol=sym,
+                spot_price=spot_price,
+                status="UNAVAILABLE",
+                details=f"Empty option chain records for {sym}.",
+            )
+
+        if spot_price > 0:
+            current_spot = spot_price
+        elif underlying > 0:
+            current_spot = underlying
+        else:
+            return cls._get_unavailable_payload(
+                symbol=sym,
+                spot_price=0.0,
+                status="UNAVAILABLE",
+                details=f"Valid underlying spot price unavailable for {sym}.",
+            )
+        expected_step = 100 if sym == "BANKNIFTY" else 50
+        is_underlying_match = (underlying > 0 and abs(underlying - current_spot) / current_spot < 0.035)
+        verification_status = "VERIFIED_SNAPSHOT"
+        verification_details = f"Direct data input verified: Underlying ₹{underlying:,.2f}"
+        data_source_label = "Direct Verified Option Data"
+
+        expiry_dates = records.get("expiryDates", [])
+        active_expiry = expiry_dates[0] if expiry_dates else None
+        tte_years = max(0.01, 4.0 / 365.0)
+
+        parsed_strikes: List[Dict[str, Any]] = []
+        tot_ce_oi = 0
+        tot_pe_oi = 0
+        tot_ce_vol = 0
+        tot_pe_vol = 0
+        tot_ce_chg = 0
+        tot_pe_chg = 0
+
+        max_strike_dist = current_spot * 0.12
+
+        for r in rows:
+            raw_strike = float(r.get("strikePrice", 0) or 0)
+            if raw_strike <= 0 or abs(raw_strike - current_spot) > max_strike_dist:
+                continue
+
+            row_expiry = r.get("expiryDate") or r.get("expiryDates")
+            if active_expiry and row_expiry and row_expiry != active_expiry:
+                continue
+
+            ce = r.get("CE") or {}
+            pe = r.get("PE") or {}
+
+            ce_oi = int(ce.get("openInterest", 0) or 0)
+            pe_oi = int(pe.get("openInterest", 0) or 0)
+            ce_vol = int(ce.get("totalTradedVolume", 0) or 0)
+            pe_vol = int(pe.get("totalTradedVolume", 0) or 0)
+            ce_chg = int(ce.get("changeinOpenInterest", 0) or 0)
+            pe_chg = int(pe.get("changeinOpenInterest", 0) or 0)
+            ce_iv = float(ce.get("impliedVolatility", 0.0) or 0.0)
+            pe_iv = float(pe.get("impliedVolatility", 0.0) or 0.0)
+            ce_price_chg = float(ce.get("change", 0.0) or 0.0)
+            pe_price_chg = float(pe.get("change", 0.0) or 0.0)
+
+            ce_buildup = cls._classify_price_oi_buildup(ce_price_chg, ce_chg)
+            pe_buildup = cls._classify_price_oi_buildup(pe_price_chg, pe_chg)
+
+            tot_ce_oi += ce_oi
+            tot_pe_oi += pe_oi
+            tot_ce_vol += ce_vol
+            tot_pe_vol += pe_vol
+            tot_ce_chg += ce_chg
+            tot_pe_chg += pe_chg
+
+            parsed_strikes.append({
+                "strike": raw_strike,
+                "ce_oi": ce_oi,
+                "pe_oi": pe_oi,
+                "ce_vol": ce_vol,
+                "pe_vol": pe_vol,
+                "ce_chg": ce_chg,
+                "pe_chg": pe_chg,
+                "ce_iv": ce_iv,
+                "pe_iv": pe_iv,
+                "ce_price_chg": ce_price_chg,
+                "pe_price_chg": pe_price_chg,
+                "ce_buildup": ce_buildup,
+                "pe_buildup": pe_buildup,
+            })
+
+        if not parsed_strikes:
+            return cls._get_unavailable_payload(
+                symbol=sym,
+                spot_price=spot_price,
+                status="UNAVAILABLE",
+                details=f"No valid option strikes found for {sym}.",
+            )
+
+        parsed_strikes.sort(key=lambda s: s["strike"])
+
+        pcr_oi = round(tot_pe_oi / tot_ce_oi, 2) if tot_ce_oi > 0 else None
+        pcr_vol = round(tot_pe_vol / tot_ce_vol, 2) if tot_ce_vol > 0 else None
+        pcr_sentiment = cls._classify_pcr_sentiment(pcr_oi)
+        pcr_desc = f"OI PCR = {pcr_oi:.2f} (Put OI {tot_pe_oi:,} / Call OI {tot_ce_oi:,})." if pcr_oi is not None else "OI PCR unavailable (zero Call OI)."
+        vol_pcr_desc = f"Volume PCR = {pcr_vol:.2f} (Put Vol {tot_pe_vol:,} / Call Vol {tot_ce_vol:,})." if pcr_vol is not None else "Volume PCR unavailable (zero Call Volume)."
+
+        # Max Pain
+        pain_table: List[Tuple[float, float]] = []
+        for cand in parsed_strikes:
+            cand_strike = cand["strike"]
+            tot_payout = 0.0
+            for row in parsed_strikes:
+                k = row["strike"]
+                if cand_strike > k:
+                    tot_payout += (cand_strike - k) * row["ce_oi"]
+                if cand_strike < k:
+                    tot_payout += (k - cand_strike) * row["pe_oi"]
+            pain_table.append((cand_strike, tot_payout))
+
+        pain_table.sort(key=lambda x: x[1])
+        max_pain_strike = pain_table[0][0] if pain_table else current_spot
+        max_pain_dist = max_pain_strike - current_spot
+
+        if abs(max_pain_dist) <= 50:
+            max_pain_bias = f"Spot is trading near theoretical Max Pain (₹{max_pain_strike:,.0f}). Expiry gravitational equilibrium."
+        elif max_pain_dist > 50:
+            max_pain_bias = f"Max Pain ₹{max_pain_strike:,.0f} (+{max_pain_dist:.0f} pts) rests above spot: Theoretical upside expiry reference."
+        else:
+            max_pain_bias = f"Max Pain ₹{max_pain_strike:,.0f} ({max_pain_dist:.0f} pts) rests below spot: Theoretical downside expiry reference."
+
+        # Separate Call Wall vs Heaviest Addition
+        active_ce_strikes = [s for s in parsed_strikes if s["ce_oi"] > 0]
+        if active_ce_strikes:
+            max_ce_row = max(active_ce_strikes, key=lambda s: s["ce_oi"])
+            call_wall_strike = max_ce_row["strike"]
+            call_wall_oi = max_ce_row["ce_oi"]
+            call_wall_chg = max_ce_row["ce_chg"]
+            call_wall_dist = call_wall_strike - current_spot
+        else:
+            call_wall_strike = current_spot
+            call_wall_oi = 0
+            call_wall_chg = 0
+            call_wall_dist = 0.0
+
+        active_pe_strikes = [s for s in parsed_strikes if s["pe_oi"] > 0]
+        if active_pe_strikes:
+            max_pe_row = max(active_pe_strikes, key=lambda s: s["pe_oi"])
+            put_floor_strike = max_pe_row["strike"]
+            put_floor_oi = max_pe_row["pe_oi"]
+            put_floor_chg = max_pe_row["pe_chg"]
+            put_floor_dist = put_floor_strike - current_spot
+        else:
+            put_floor_strike = current_spot
+            put_floor_oi = 0
+            put_floor_chg = 0
+            put_floor_dist = 0.0
+
+        ce_addition_strikes = [s for s in parsed_strikes if s["ce_chg"] > 0]
+        if ce_addition_strikes:
+            max_ce_add_row = max(ce_addition_strikes, key=lambda s: s["ce_chg"])
+            heaviest_ce_add_strike = max_ce_add_row["strike"]
+            heaviest_ce_add_chg = max_ce_add_row["ce_chg"]
+            heaviest_ce_add_oi = max_ce_add_row["ce_oi"]
+            heaviest_ce_add_dist = heaviest_ce_add_strike - current_spot
+        else:
+            heaviest_ce_add_strike = call_wall_strike
+            heaviest_ce_add_chg = 0
+            heaviest_ce_add_oi = call_wall_oi
+            heaviest_ce_add_dist = call_wall_dist
+
+        pe_addition_strikes = [s for s in parsed_strikes if s["pe_chg"] > 0]
+        if pe_addition_strikes:
+            max_pe_add_row = max(pe_addition_strikes, key=lambda s: s["pe_chg"])
+            heaviest_pe_add_strike = max_pe_add_row["strike"]
+            heaviest_pe_add_chg = max_pe_add_row["pe_chg"]
+            heaviest_pe_add_oi = max_pe_add_row["pe_oi"]
+            heaviest_pe_add_dist = heaviest_pe_add_strike - current_spot
+        else:
+            heaviest_pe_add_strike = put_floor_strike
+            heaviest_pe_add_chg = 0
+            heaviest_pe_add_oi = put_floor_oi
+            heaviest_pe_add_dist = put_floor_dist
+
+        # Confirmed Writing
+        put_writing_confirmed = any(s["pe_buildup"] == "SHORT_BUILDUP" and s["pe_chg"] > 0 for s in parsed_strikes)
+        call_writing_confirmed = any(s["ce_buildup"] == "SHORT_BUILDUP" and s["ce_chg"] > 0 for s in parsed_strikes)
+        put_writing_contracts = sum(s["pe_chg"] for s in parsed_strikes if s["pe_buildup"] == "SHORT_BUILDUP" and s["pe_chg"] > 0)
+        call_writing_contracts = sum(s["ce_chg"] for s in parsed_strikes if s["ce_buildup"] == "SHORT_BUILDUP" and s["ce_chg"] > 0)
+
+        put_writing_status = "CONFIRMED" if put_writing_confirmed else ("UNCONFIRMED" if pe_addition_strikes else "UNAVAILABLE")
+        call_writing_status = "CONFIRMED" if call_writing_confirmed else ("UNCONFIRMED" if ce_addition_strikes else "UNAVAILABLE")
+
+        if put_writing_contracts > call_writing_contracts * 1.25 and put_writing_confirmed:
+            writing_sentiment = "Confirmed Put Writing Dominance"
+            writing_status = "CONFIRMED_PUT_WRITING"
+            writing_intensity = "Heavy Put Support"
+        elif call_writing_contracts > put_writing_contracts * 1.25 and call_writing_confirmed:
+            writing_sentiment = "Confirmed Call Writing Dominance"
+            writing_status = "CONFIRMED_CALL_WRITING"
+            writing_intensity = "Heavy Call Resistance"
+        else:
+            writing_sentiment = "Balanced Writing / Accumulation"
+            writing_status = "BALANCED"
+            writing_intensity = "Normal Skew"
+
+        atm_strike_row = min(parsed_strikes, key=lambda s: abs(s["strike"] - current_spot))
+        atm_strike = atm_strike_row["strike"]
+        atm_ce_iv = atm_strike_row.get("ce_iv", 0.0)
+        atm_pe_iv = atm_strike_row.get("pe_iv", 0.0)
+        if atm_ce_iv > 0 and atm_pe_iv > 0:
+            atm_iv_avg = round((atm_ce_iv + atm_pe_iv) / 2.0, 2)
+        else:
+            atm_iv_avg = round(max(atm_ce_iv, atm_pe_iv, 15.0), 2)
+        iv_skew = round(atm_pe_iv - atm_ce_iv, 2)
+
+        # Build key strikes with positioning
+        key_strikes = []
+        for s in parsed_strikes:
+            stk = s["strike"]
+            c_oi = s["ce_oi"]
+            p_oi = s["pe_oi"]
+            c_chg = s["ce_chg"]
+            p_chg = s["pe_chg"]
+            stk_pcr = round(p_oi / c_oi, 2) if c_oi > 0 else (None if p_oi == 0 else 99.99)
+            
+            pos_label, pos_class = cls._evaluate_strike_positioning(
+                stk=stk,
+                spot=current_spot,
+                c_oi=c_oi,
+                p_oi=p_oi,
+                c_chg=c_chg,
+                p_chg=p_chg,
+                ce_buildup=s.get("ce_buildup", "UNCONFIRMED"),
+                pe_buildup=s.get("pe_buildup", "UNCONFIRMED"),
+                call_wall_strike=call_wall_strike,
+                put_floor_strike=put_floor_strike,
+            )
+
+            key_strikes.append({
+                "strike": stk,
+                "ce_oi": c_oi,
+                "pe_oi": p_oi,
+                "ce_chg": c_chg,
+                "pe_chg": p_chg,
+                "pcr": stk_pcr,
+                "bias": pos_label,
+                "positioning": pos_label,
+                "positioning_class": pos_class,
+                "ce_buildup": s.get("ce_buildup", "UNCONFIRMED"),
+                "pe_buildup": s.get("pe_buildup", "UNCONFIRMED"),
+                "is_atm": (stk == atm_strike),
+                "is_max_pain": (stk == max_pain_strike),
+                "is_highest_ce_oi": (stk == call_wall_strike and c_oi > 0),
+                "is_highest_pe_oi": (stk == put_floor_strike and p_oi > 0),
+                "is_highest_ce_add": (stk == heaviest_ce_add_strike and c_chg > 0),
+                "is_highest_pe_add": (stk == heaviest_pe_add_strike and p_chg > 0),
+            })
+
+        return {
+            "status": "CALCULATED",
+            "symbol": sym,
+            "spot_price": current_spot,
+            "pcr_oi": pcr_oi,
+            "pcr_volume": pcr_vol,
+            "pcr_sentiment": pcr_sentiment,
+            "pcr_description": pcr_desc,
+            "volume_pcr_description": vol_pcr_desc,
+            "net_ce_oi_change": tot_ce_chg,
+            "net_pe_oi_change": tot_pe_chg,
+            "net_oi_change": tot_pe_chg - tot_ce_chg,
+            "call_writing_contracts": call_writing_contracts,
+            "put_writing_contracts": put_writing_contracts,
+            "writing_sentiment": writing_sentiment,
+            "writing_status": writing_status,
+            "put_writing_status": put_writing_status,
+            "call_writing_status": call_writing_status,
+            "max_pain": max_pain_strike,
+            "max_pain_distance": max_pain_dist,
+            "max_pain_bias": max_pain_bias,
+            "major_resistance_strike": call_wall_strike,
+            "major_resistance_oi": call_wall_oi,
+            "major_support_strike": put_floor_strike,
+            "major_support_oi": put_floor_oi,
+            "heaviest_call_addition_strike": heaviest_ce_add_strike,
+            "heaviest_call_addition_chg": heaviest_ce_add_chg,
+            "heaviest_put_addition_strike": heaviest_pe_add_strike,
+            "heaviest_put_addition_chg": heaviest_pe_add_chg,
+            "atm_iv": atm_iv_avg,
+            "iv_skew": iv_skew,
+            "atm_strike": atm_strike,
+            "key_strikes": key_strikes,
+        }
 
     @classmethod
     def _load_option_chain_data(cls, symbol: str) -> Tuple[Optional[Dict[str, Any]], str]:

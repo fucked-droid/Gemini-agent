@@ -37,6 +37,19 @@ DHAN_BASE_URL = os.getenv("DHAN_BASE_URL", "https://api.dhan.co/v2")
 DHAN_WSS_URL = os.getenv("DHAN_WSS_URL", "wss://api-feed.dhan.co")
 DHAN_SCRIP_MASTER_URL = "https://images.dhan.co/api-data/api-scrip-master.csv"
 
+# Web Security & Feed Sync Configuration
+FEED_SYNC_API_KEY = os.getenv("FEED_SYNC_API_KEY", "").strip()
+FEED_SYNC_MAX_AGE_SECONDS = int(os.getenv("FEED_SYNC_MAX_AGE_SECONDS", "300"))
+_raw_allowed_origins = os.getenv(
+    "ALLOWED_ORIGINS",
+    "http://localhost:8000,http://127.0.0.1:8000,https://gemini-agent-production-4247f579.up.railway.app,https://gemini-agent-7neu.onrender.com",
+)
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in _raw_allowed_origins.split(",")
+    if origin.strip() and origin.strip() != "*"
+]
+
 # Cache & Storage Directories
 CACHE_DIR = PROJECT_ROOT / "data" / "cache"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
